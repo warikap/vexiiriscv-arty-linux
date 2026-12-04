@@ -1,13 +1,13 @@
-# vexiiriscv-arty-linux: stage 0 snapshot
+# vexiiriscv-arty-linux: stage 1 snapshot
 
 Linux-capable VexiiRiscv SoC on the Digilent Arty A7-35, built in stages.
-This commit is the state after **stage 0: Vivado batch flow and Arty A7-35
-constraints**.
+This commit is the state after **stage 1: VexiiRiscv generation, IP
+packaging and first simulation**.
 
-Shared Vivado batch flow (hw/common/vivado.mk: project, bitstream, JTAG
-programming, configuration flash, block design export), the Arty A7-35
-master constraints, timing constraints for a single clock domain on the MIG
-ui_clk and a prepared, not yet used QSPI constraint file.
+VexiiRiscv RV32IMA + S/U + Sv32 generated with vexiiriscv.soc.litex.SocGen
+at a pinned SHA (CLINT and PLIC inside), the committed netlist, an AXI
+wrapper packaged as a Vivado IP core, and a Verilator testbench of the
+netlist for reset vector, timer and fence.i.
 
 The complete documentation (README.md with build, flash and boot
 instructions, RESULTS.md) is in the latest commit of this repository.

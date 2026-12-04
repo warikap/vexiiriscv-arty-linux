@@ -1,0 +1,4 @@
+`verilator_config
+// The generated netlist is linted separately (make lint-netlist,
+// informative); keep the wrapper lint focused on hand-written src/.
+lint_off -file "*rtl/VexiiArty.v"

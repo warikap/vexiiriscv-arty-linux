@@ -1,0 +1,42 @@
+# Options for vexiiriscv.soc.litex.SocGen (single source of truth).
+# '#' starts a comment; lines are joined with spaces by the Makefile.
+# --netlist-name and --netlist-directory are added by the Makefile.
+# Option names are taken from upstream Soc.scala / Param.scala at VEXII_SHA.
+# Numeric values of --memory-region and --reset-vector are parsed as
+# decimal (BigInt(String) / scopt Long), hex is not accepted there.
+
+# Core: RV32IMA + Zicsr/Zifencei + S/U (MMU Sv32 implied by S) + Zicntr
+--xlen=32
+--with-mul
+--with-div
+--with-rva
+--with-supervisor
+--with-user
+--with-rdtime
+
+# Boot from the BRAM boot ROM on pBus at 0x0 (default is 0x80000000)
+--reset-vector=0
+
+# L1 caches: 1 way x 64 sets (default) x 64 B lines = 4 KiB each.
+# The data cache is write-back, non-coherent (single hart, no DMA).
+--fetch-l1
+--fetch-l1-ways=1
+--lsu-l1
+--lsu-l1-ways=1
+
+# Pipeline / timing
+--allow-bypass-from=0
+--relaxed-branch
+
+# SoC: 1 hart (default --cpu-count=1), no L2 (default --l2-bytes=0),
+# no DMA, no JTAG; mBus AXI4 data width = MIG AXI width
+--litedram-width=32
+
+# Physical memory attributes: BASE,SIZE,MODE,BUS (decimal)
+#   MODE: x = executable, c = cacheable (main); BUS: m = mBus AXI4, p = pBus AXI-Lite
+# Boot ROM   0x0000_0000, 64 KiB, executable, uncached, pBus
+--memory-region=0,65536,x,p
+# DDR3       0x8000_0000, 256 MiB, executable, cached, mBus
+--memory-region=2147483648,268435456,xc,m
+# Peripherals 0x9000_0000, 256 MiB, not executable, pBus
+--memory-region=2415919104,268435456,rw,p
