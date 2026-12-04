@@ -5,7 +5,7 @@
 #
 # Usage: vivado -mode batch -nojournal -nolog -source package_ip.tcl
 #        (run from build/, see Makefile target 'ip')
-# Inputs: src/vexii_axi.v, src/vexii_rams.v, rtl/VexiiArty.v
+# Inputs: src/vexii_axi.v, src/vexii_rams.v, rtl/VexiiArty.v, src/bd/bd.tcl
 # Output: repo/component.xml (+ imported sources, xgui)
 #
 ###################################################################
@@ -94,10 +94,32 @@ expect_busif_param $mem    ID_WIDTH         4
 expect_busif_param $mem    MAX_BURST_LENGTH 16
 expect_busif_param $periph PROTOCOL         AXI4LITE
 
+# irq is LEVEL_HIGH: the VexiiRiscv PLIC has level gateways only
+# (PlicGatewayActiveHigh), a pulse arriving between claim and complete is lost
+# ('make -C hw/sim test-plic-lite'), so every interrupt source must be
+# level-sensitive (AXI UART16550 ip2intc_irpt is LEVEL_HIGH).
+# The value is resolved as 'generated', like the interrupt inputs of the Xilinx
+# cores (MicroBlaze-V INTERRUPT, axi_intc INTERRUPT_INPUT): the block design
+# propagates the per-bit value of the driver (an xlconcat gives e.g.
+# NULL:LEVEL_HIGH, constant 0 bits are NULL), which a fixed value would reject
+# with BD 41-238. bd/bd.tcl (post_propagate) fails the validation instead when
+# any driven bit is not LEVEL_HIGH.
+set irq_bi [ipx::get_bus_interfaces irq -of_objects $core]
+expect_busif_param $irq_bi SENSITIVITY LEVEL_HIGH
+set_property value_resolve_type generated [ipx::get_bus_parameters SENSITIVITY -of_objects $irq_bi]
+
 set n_busif [llength [ipx::get_bus_interfaces -of_objects $core]]
 if {$n_busif != 5} {
     error "Expected 5 bus interfaces, found $n_busif: [get_property name [ipx::get_bus_interfaces -of_objects $core]]"
 }
+
+#------------------------------------------------------------------
+# Block design hooks (bd/bd.tcl, irq sensitivity check)
+#------------------------------------------------------------------
+file mkdir [file join $repo_dir bd]
+file copy -force [file join $script_dir src bd bd.tcl] [file join $repo_dir bd bd.tcl]
+set bd_fg [ipx::add_file_group -type xilinx_blockdiagram {} $core]
+set_property type tclSource [ipx::add_file bd/bd.tcl $bd_fg]
 
 #------------------------------------------------------------------
 # Address spaces: 4 GB for each master so assign_bd_address works

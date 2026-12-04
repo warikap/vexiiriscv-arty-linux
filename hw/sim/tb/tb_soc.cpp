@@ -1,0 +1,1152 @@
+// Verilator testbench for the VexiiRiscv IP wrapper vexii_axi
+// (hw/ip/vexii/src/vexii_axi.v + rtl/VexiiArty.v + src/vexii_rams.v).
+//
+// C++ slave models stand in for the block design:
+//   m_axi_periph (pBus, AXI4-Lite), like axi_crossbar (Lite) + slaves:
+//     0x0000_0000  boot ROM 32 KB (axi_bram_ctrl + BRAM, writable), +rom=
+//     0x9200_0000  AXI UART-Lite (PG142): RX 0x0, TX 0x4, STAT 0x8, CTRL 0xC;
+//                  interrupt = one-cycle pulse, exactly as axi_uartlite_v2_0
+//                  (enable & (rx_present rising | tx_empty rising)) -> irq[1]
+//                  +uart16550: AXI UART16550 instead (regs at +0x1000, stride 4,
+//                  level interrupt), see Uart16550
+//     0x9300_0000  AXI Quad SPI (legacy, x1, FIFO 256) + 16 MB SPI NOR
+//                  (tb/qspi_model.h); +qspi_absent -> DECERR
+//     0x9400_0000  AXI GPIO dual: DATA1 0x0 / TRI1 0x4 = sw[3:0] (inputs),
+//                  DATA2 0x8 / TRI2 0xC = led[3:1] (outputs)
+//     0x9F00_0000  testbench control (simulation only, not in the SoC)
+//     everything else: DECERR, RDATA 0xDEC0DE1C (axi_crossbar decerr slave)
+//   m_axi_mem (mBus, AXI4, ID 4): MIG-like DDR model, 256 MB @ 0x8000_0000,
+//     sparse pages filled with 0xCC; everything else DECERR.
+//
+// Testbench control (0x9F00_0000):
+//   +0x00 W  finish, value = exit code (0 = PASS)
+//   +0x04 W  character to the console (same stream as UART TX, no delay)
+//   +0x08 R  testbench cycle counter (low 32 bits)
+//   +0x0C W  log value (hex) on the TB log
+//   +0x10 W  push a byte into the UART RX FIFO (as if received on the line)
+//   +0x14 W  level of irq[31:2] (bits 31:2 of the value)
+//   +0x18 R  number of UART interrupt pulses (UART-Lite) / rising edges (16550)
+//
+// Plusargs (bus models):
+//   +jitter[=seed]       random READY stalls and response latencies on both buses
+//   +m_aw_mode=0|1|2     mBus AWREADY: 0 independent of W; 1 only after at least
+//                        one W beat of that burst was accepted (W before AW);
+//                        2 only after the whole W burst (WLAST) was accepted
+//   +p_aw_mode=0|1       pBus AWREADY: 0 independent; 1 only after the W beat
+//   +m_w_needs_aw        mBus WREADY only while an AW is pending (crossbar-like)
+//   +m_r_ooo             mBus read data of different IDs returned out of order
+//   +mem_lat=<n>         mBus first-beat read / B latency base (default 12)
+//   +io_lat=<n>          pBus R/B latency base (default 2)
+// Plusargs (UART / host model, see RxFeeder):
+//   +rx=<file> [+rx_proto] [+rx_after=<text>] [+rx_cycles=<n>] [+rx_send_rest]
+//                        (+rx_proto default rx_after: the complete prompt line incl. CR LF)
+//   +tx_cycles=<n>       cycles per TX byte (default 800 = 16550 divisor 5:
+//                        16 x 5 clocks per bit, 10 bits; UART-Lite 460800 bd = 1760)
+//   +rx_cycles=<n>       cycles per RX byte (default 800; 0 = flow controlled)
+//   +txlog=<file>        copy of the console stream, +quiet: no echo to stdout
+//   +rx_oe_at=<frame>:<n> set the RX overrun flag after payload byte n of frame
+//   +tx_end=<text>       at the first instruction fetch from DDR the UART TX must
+//                        be idle and the console must end with <text> (\r \n)
+//   +uart16550           AXI UART16550 model instead of UART-Lite
+//   +rom_text_end=<a>    end of the ROM .text: pBus reads below it count as fetches
+// Plusargs (other):
+//   +rom=<file>          ROM image (.bin, or .mem with one hex word per line)
+//   +sw=<n>              switches sw[3:0] (GPIO channel 1)
+//   +qspi_img=<file> +qspi_off=<n> +qspi_absent +qspi_byte_cycles=<n>
+//   +expect=<text>       repeatable, ordered; PASS when all were seen
+//   +fail_on=<text>      repeatable; FAIL as soon as the text is seen
+//   +post_cycles=<n>     cycles simulated after the last expect (default 2000)
+//   +max_cycles=<n>      timeout -> FAIL (default 50,000,000)
+//   +check_mem=<addr>:<file>  compare DDR with <file> at the first instruction
+//                        fetch from DDR (first mBus AR with ID +ifetch_id, default 0)
+//   +trace=<file.fst>    FST waveform (+trace_start=<cycle>)
+//   +bus_log=<n>         print the first n bus transactions
+//
+// Protocol checks on the masters (always on): VALID held until READY with a
+// stable payload (AR/AW/W on both buses), W beat count vs AWLEN and WLAST,
+// AxSIZE = 2, AxBURST = INCR/WRAP, INCR bursts inside a 4 KB page, ID bits
+// [3:2] = 0, constant AxCACHE/AxPROT/AxLOCK, RREADY/BREADY never needed for
+// progress (deadlock -> timeout with a state dump).
+//
+// Exit code: 0 = PASS, 1 = FAIL. Testbench messages go to stderr as
+// "[TB] ..."; the console (UART TX + simctl putc) goes to stdout.
+
+#include <algorithm>
+#include <cstdarg>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <memory>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "Vvexii_axi.h"
+#include "verilated.h"
+#include "verilated_fst_c.h"
+
+static uint64_t g_cycle = 0;
+
+#define TBLOG(...) do { fprintf(stderr, "[TB] %10llu: ", (unsigned long long)g_cycle); \
+                        fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
+#define QSPI_LOG(...) do { fprintf(stderr, "[TB] %10llu: QSPI ", (unsigned long long)g_cycle); \
+                           fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
+#include "qspi_model.h"
+
+// ---------------------------------------------------------------------------
+// Plusargs
+// ---------------------------------------------------------------------------
+static int g_argc;
+static char **g_argv;
+
+static bool parg_flag(const char *name)
+{
+    std::string p = std::string("+") + name;
+    for (int i = 1; i < g_argc; i++)
+        if (p == g_argv[i] || std::string(g_argv[i]).rfind(p + "=", 0) == 0)
+            return true;
+    return false;
+}
+
+static bool parg_str(const char *name, std::string &out)
+{
+    std::string p = std::string("+") + name + "=";
+    for (int i = 1; i < g_argc; i++)
+        if (std::string(g_argv[i]).rfind(p, 0) == 0) {
+            out = std::string(g_argv[i]).substr(p.size());
+            return true;
+        }
+    return false;
+}
+
+static std::vector<std::string> parg_all(const char *name)
+{
+    std::vector<std::string> v;
+    std::string p = std::string("+") + name + "=";
+    for (int i = 1; i < g_argc; i++)
+        if (std::string(g_argv[i]).rfind(p, 0) == 0)
+            v.push_back(std::string(g_argv[i]).substr(p.size()));
+    return v;
+}
+
+static uint64_t parg_u64(const char *name, uint64_t def)
+{
+    std::string s;
+    if (!parg_str(name, s)) return def;
+    return strtoull(s.c_str(), nullptr, 0);
+}
+
+static std::vector<uint8_t> read_file(const std::string &path)
+{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { TBLOG("cannot open %s", path.c_str()); exit(1); }
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// ---------------------------------------------------------------------------
+// Memory map and memories
+// ---------------------------------------------------------------------------
+static const uint32_t ROM_BASE = 0x00000000, ROM_SIZE = 32 * 1024;
+static const uint32_t DDR_BASE = 0x80000000, DDR_SIZE = 256u * 1024 * 1024;
+static const uint32_t UART_BASE = 0x92000000, QSPI_BASE = 0x93000000, GPIO_BASE = 0x94000000;
+static const uint32_t SIMCTL_BASE = 0x9F000000;
+
+static std::vector<uint8_t> g_rom(ROM_SIZE, 0);
+
+struct SparseRam {
+    std::unordered_map<uint32_t, std::unique_ptr<uint8_t[]>> pages;
+    uint8_t *page(uint32_t off) {
+        auto &p = pages[off >> 12];
+        if (!p) { p.reset(new uint8_t[4096]); memset(p.get(), 0xCC, 4096); }
+        return p.get();
+    }
+    uint8_t rd8(uint32_t off) { return page(off)[off & 4095]; }
+    uint32_t rd32(uint32_t off) { uint32_t v; memcpy(&v, page(off) + (off & 4095), 4); return v; }
+    void wr8(uint32_t off, uint8_t v) { page(off)[off & 4095] = v; }
+};
+static SparseRam g_ddr;
+
+static std::mt19937 g_rng(1);
+static bool g_jitter = false;
+static bool jit_stall(int pct) { return g_jitter && (int)(g_rng() % 100) < pct; }
+static int jit_delay(int maxd) { return g_jitter ? (int)(g_rng() % (maxd + 1)) : 0; }
+
+static uint64_t g_bus_log = 0;
+static void bus_log(const char *fmt, uint32_t a, uint32_t b, uint32_t c, uint32_t d = 0)
+{
+    if (!g_bus_log) return;
+    g_bus_log--;
+    fprintf(stderr, "[TB] %10llu: ", (unsigned long long)g_cycle);
+    fprintf(stderr, fmt, a, b, c, d);
+    fputc('\n', stderr);
+}
+
+// ---------------------------------------------------------------------------
+// Console (UART TX + simctl putc)
+// ---------------------------------------------------------------------------
+static std::string g_con;
+static FILE *g_txlog = nullptr;
+static bool g_echo = true;
+
+static void con_putc(char c)
+{
+    g_con.push_back(c);
+    if (g_echo) { fputc(c, stdout); fflush(stdout); }
+    if (g_txlog) { fputc(c, g_txlog); fflush(g_txlog); }
+}
+
+// ---------------------------------------------------------------------------
+// AXI UART-Lite (axi_uartlite_v2_0, 8N1, no parity)
+// ---------------------------------------------------------------------------
+struct Uart {
+    std::deque<uint8_t> rxf, txf;
+    bool overrun = false, frame = false, intr_en = false;
+    int tx_shift = -1;
+    uint64_t tx_busy = 0, tx_cycles = 1760;
+    // interrupt logic of the IP (registered)
+    bool rx_pre = false, tx_pre = false, intr = false;
+    bool rd_rx = false, wr_tx = false;        // bus events in the current cycle
+    uint64_t irq_pulses = 0, rx_overruns = 0, tx_drops = 0, pops = 0;
+    uint64_t err_rd_empty = 0;
+
+    uint32_t stat() const {
+        return (rxf.empty() ? 0 : 1) | (rxf.size() >= 16 ? 2 : 0) | (txf.empty() ? 4 : 0) |
+               (txf.size() >= 16 ? 8 : 0) | (intr_en ? 16 : 0) | (overrun ? 32 : 0) | (frame ? 64 : 0);
+    }
+    // resp: 0 OKAY, 2 SLVERR (RX read on an empty FIFO, like ip2bus_error)
+    uint32_t read(uint32_t off, int &resp) {
+        resp = 0;
+        switch (off & 0xC) {
+        case 0x0:
+            rd_rx = true;
+            if (rxf.empty()) { resp = 2; err_rd_empty++; TBLOG("UART: RX read on an empty FIFO -> SLVERR"); return 0; }
+            { uint8_t b = rxf.front(); rxf.pop_front(); pops++; return b; }
+        case 0x8: { uint32_t s = stat(); overrun = frame = false; return s; }
+        default: return 0;
+        }
+    }
+    int write(uint32_t off, uint32_t v, uint8_t strb) {
+        if (!(strb & 1)) return 0;
+        switch (off & 0xC) {
+        case 0x4:
+            wr_tx = true;
+            if (txf.size() >= 16) { tx_drops++; TBLOG("UART TX FIFO full, byte 0x%02x dropped (SLVERR)", v & 0xFF); return 2; }
+            txf.push_back(v & 0xFF);
+            return 0;
+        case 0xC:
+            if (v & 1) txf.clear();
+            if (v & 2) rxf.clear();
+            intr_en = (v >> 4) & 1;
+            return 0;
+        default: return 0;
+        }
+    }
+    bool rx_push(uint8_t b) {
+        if (rxf.size() >= 16) { overrun = true; rx_overruns++; TBLOG("UART RX OVERRUN (byte 0x%02x lost)", b); return false; }
+        rxf.push_back(b);
+        return true;
+    }
+    // One clock edge
+    void tick() {
+        if (tx_shift >= 0 && --tx_busy == 0) { con_putc((char)tx_shift); tx_shift = -1; }
+        if (tx_shift < 0 && !txf.empty()) {
+            tx_shift = txf.front(); txf.pop_front();
+            tx_busy = tx_cycles ? tx_cycles : 1;
+        }
+        bool rx_present = !rxf.empty(), tx_empty = txf.empty();
+        bool nintr = intr_en && ((rx_present && !rx_pre) || (tx_empty && !tx_pre));
+        rx_pre = rd_rx ? false : rx_present;
+        tx_pre = wr_tx ? false : tx_empty;
+        rd_rx = wr_tx = false;
+        if (nintr) irq_pulses++;
+        intr = nintr;
+    }
+};
+static Uart g_uart;
+
+// ---------------------------------------------------------------------------
+// AXI UART16550 (PG143) register model, selected with +uart16550.
+// Registers at UART_BASE + 0x1000 + 4 * index (8-bit, data lane 0):
+//   0 RBR (R) / THR (W) / DLL (DLAB)   1 IER / DLM (DLAB)
+//   2 IIR (R) / FCR (W)                3 LCR (bit 7 = DLAB)
+//   4 MCR   5 LSR   6 MSR   7 SCR
+// FIFOs 16 bytes (FCR bit 0), RX trigger level FCR[7:6] = 1/4/8/14.
+// Interrupt (ip2intc_irpt) is a LEVEL, highest priority first:
+//   RLS  (IER bit 2): LSR overrun                      IIR 0x6, LSR read clears
+//   RDA  (IER bit 0): RX count >= trigger              IIR 0x4
+//   CTI  (IER bit 0): RX not empty, no RX push/read
+//                     for 4 character times            IIR 0xC
+//   THRE (IER bit 1): TX FIFO empty; set on the empty edge and when ETBEI is
+//                     enabled with an empty FIFO; cleared by an IIR read that
+//                     reports it or by a THR write     IIR 0x2
+// IIR bits [7:6] = 11 with FIFOs enabled. The line rate in the model is the
+// +tx_cycles/+rx_cycles setting; the divisor is only logged.
+// ---------------------------------------------------------------------------
+struct Uart16550 {
+    std::deque<uint8_t> rxf, txf;
+    uint8_t ier = 0, lcr = 0, mcr = 0, scr = 0, dll = 0, dlm = 0, fcr = 0;
+    bool fifo_en = false, oe = false, thre_ip = false;
+    int tx_shift = -1;
+    uint64_t tx_busy = 0, tx_cycles = 800, last_rx_act = 0;
+    uint64_t rx_overruns = 0, pops = 0, irq_rises = 0;
+    // RX pop statistics while stat_on (payload window of the host model)
+    bool stat_on = false;
+    uint64_t stat_pops = 0, first_pop = 0, last_pop = 0, max_gap = 0, max_fill = 0;
+    bool irq = false;
+
+    unsigned trigger() const { static const unsigned t[4] = {1, 4, 8, 14}; return fifo_en ? t[fcr >> 6] : 1; }
+    unsigned depth() const { return fifo_en ? 16 : 1; }
+    bool cti() const { return !rxf.empty() && g_cycle - last_rx_act > 4 * tx_cycles; }
+    uint8_t lsr() const {
+        bool temt = txf.empty() && tx_shift < 0;
+        return (rxf.empty() ? 0 : 1) | (oe ? 2 : 0) | (txf.empty() ? 0x20 : 0) | (temt ? 0x40 : 0);
+    }
+    uint8_t iir_id() const {
+        if ((ier & 4) && oe) return 0x6;
+        if ((ier & 1) && rxf.size() >= trigger()) return 0x4;
+        if ((ier & 1) && cti()) return 0xC;
+        if ((ier & 2) && thre_ip) return 0x2;
+        return 0x1;
+    }
+    bool rx_push(uint8_t b) {
+        last_rx_act = g_cycle;
+        if (rxf.size() >= depth()) { oe = true; rx_overruns++; TBLOG("UART16550 RX OVERRUN (byte 0x%02x lost)", b); return false; }
+        rxf.push_back(b);
+        if (stat_on) max_fill = std::max<uint64_t>(max_fill, rxf.size());
+        return true;
+    }
+    uint32_t read(uint32_t idx) {
+        bool dlab = lcr & 0x80;
+        switch (idx) {
+        case 0:
+            if (dlab) return dll;
+            last_rx_act = g_cycle;
+            if (rxf.empty()) return 0;
+            {
+                uint8_t b = rxf.front(); rxf.pop_front(); pops++;
+                if (stat_on) {
+                    if (stat_pops == 0) first_pop = g_cycle;
+                    else max_gap = std::max(max_gap, g_cycle - last_pop);
+                    last_pop = g_cycle; stat_pops++;
+                }
+                return b;
+            }
+        case 1: return dlab ? dlm : ier;
+        case 2: {
+            uint8_t id = iir_id();
+            if (id == 0x2) thre_ip = false;
+            return (fifo_en ? 0xC0 : 0) | id;
+        }
+        case 3: return lcr;
+        case 4: return mcr;
+        case 5: { uint8_t v = lsr(); oe = false; return v; }
+        case 6: return 0xB0;            // CTS, DSR, DCD asserted
+        default: return scr;
+        }
+    }
+    void write(uint32_t idx, uint8_t v) {
+        bool dlab = lcr & 0x80;
+        switch (idx) {
+        case 0:
+            if (dlab) { dll = v; break; }
+            thre_ip = false;
+            if (txf.size() < depth()) txf.push_back(v);
+            else TBLOG("UART16550 TX FIFO full, byte 0x%02x dropped", v);
+            break;
+        case 1:
+            if (dlab) { dlm = v; break; }
+            if ((v & 2) && !(ier & 2) && txf.empty()) thre_ip = true;   // ETBEI with an empty THR
+            ier = v & 0x0F;
+            break;
+        case 2:
+            fifo_en = v & 1;
+            fcr = v & 0xC9;
+            if (v & 2) { rxf.clear(); }
+            if (v & 4) { txf.clear(); }
+            break;
+        case 3:
+            if ((lcr & 0x80) && !(v & 0x80))
+                TBLOG("UART16550: divisor %u, LCR 0x%02x", (unsigned)(dlm << 8 | dll), v);
+            lcr = v;
+            break;
+        case 4: mcr = v; break;
+        case 7: scr = v; break;
+        default: break;
+        }
+    }
+    void tick() {
+        if (tx_shift >= 0 && --tx_busy == 0) { con_putc((char)tx_shift); tx_shift = -1; }
+        if (tx_shift < 0 && !txf.empty()) {
+            tx_shift = txf.front(); txf.pop_front();
+            tx_busy = tx_cycles ? tx_cycles : 1;
+            if (txf.empty()) thre_ip = true;            // FIFO became empty
+        }
+        bool n = iir_id() != 0x1;
+        if (n && !irq) irq_rises++;
+        irq = n;
+    }
+};
+static Uart16550 g_u16;
+static bool g_use16550 = false;
+
+static void uart_stat(bool on) { g_u16.stat_on = on; }
+static void uart_inject_oe() { if (g_use16550) { g_u16.oe = true; g_u16.rx_overruns++; } else { g_uart.overrun = true; } }
+static bool uart_rx_push(uint8_t b) { return g_use16550 ? g_u16.rx_push(b) : g_uart.rx_push(b); }
+static size_t uart_rx_count() { return g_use16550 ? g_u16.rxf.size() : g_uart.rxf.size(); }
+static size_t uart_rx_depth() { return g_use16550 ? g_u16.depth() : 16; }
+
+// ---------------------------------------------------------------------------
+// AXI GPIO (dual channel): channel 1 = sw[3:0] inputs, channel 2 = led[3:1]
+// ---------------------------------------------------------------------------
+struct Gpio {
+    uint32_t tri1 = 0xFFFFFFFF, data2 = 0, tri2 = 0xFFFFFFFF, sw = 0;
+    uint32_t read(uint32_t off) {
+        switch (off & 0xC) {
+        case 0x0: return sw & 0xF;
+        case 0x4: return tri1;
+        case 0x8: return data2;
+        default:  return tri2;
+        }
+    }
+    void write(uint32_t off, uint32_t v) {
+        switch (off & 0xC) {
+        case 0x0: break;                   // inputs only
+        case 0x4: tri1 = v; break;
+        case 0x8:
+            if ((v & 7) != (data2 & 7)) TBLOG("GPIO led[3:1]=0x%x", v & 7);
+            data2 = v & 7;
+            break;
+        default: tri2 = v; break;
+        }
+    }
+};
+static Gpio g_gpio;
+
+static AxiQspi g_qspi;
+static bool g_qspi_absent = false;
+static uint64_t g_qspi_axi_cycles = 8;
+static bool in_qspi(uint32_t a) { return !g_qspi_absent && a - QSPI_BASE < 0x10000; }
+
+// ---------------------------------------------------------------------------
+// Testbench control
+// ---------------------------------------------------------------------------
+static bool g_finish = false;
+static uint32_t g_finish_code = 0;
+static uint32_t g_irq_level = 0;      // irq[31:2] from simctl
+
+static uint32_t simctl_read(uint32_t off)
+{
+    switch (off & 0xFC) {
+    case 0x08: return (uint32_t)g_cycle;
+    case 0x18: return (uint32_t)(g_use16550 ? g_u16.irq_rises : g_uart.irq_pulses);
+    default: return 0;
+    }
+}
+
+static void simctl_write(uint32_t off, uint32_t v)
+{
+    switch (off & 0xFC) {
+    case 0x00: g_finish = true; g_finish_code = v; TBLOG("simctl finish code=%u", v); break;
+    case 0x04: con_putc((char)(v & 0xFF)); break;
+    case 0x0C: TBLOG("simctl value=0x%08x", v); break;
+    case 0x10: TBLOG("simctl: UART RX byte 0x%02x injected", v & 0xFF); uart_rx_push(v & 0xFF); break;
+    case 0x14:
+        if ((v & ~3u) != g_irq_level) TBLOG("simctl: irq[31:2] level = 0x%08x", v & ~3u);
+        g_irq_level = v & ~3u;
+        break;
+    default: break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pBus address decoding (resp 0 OKAY, 2 SLVERR, 3 DECERR)
+// ---------------------------------------------------------------------------
+static uint64_t g_p_decerr = 0;
+static uint64_t g_rom_writes = 0;          // pBus writes into the ROM/BRAM window
+// pBus reads while the 16550 payload statistics are on (+rom_text_end splits
+// ROM reads into instruction fetches (.text) and data (.rodata/.bss/stack))
+static uint32_t g_rom_text_end = 0;
+static uint64_t g_win_ar = 0, g_win_ar_uart = 0, g_win_ar_text = 0, g_win_ar_romdata = 0,
+                g_win_ar_other = 0, g_win_ar_prot_i = 0, g_win_aw = 0;
+
+static uint32_t pbus_read(uint32_t addr, int &resp)
+{
+    resp = 0;
+    uint32_t a = addr & ~3u;
+    if (a - ROM_BASE < ROM_SIZE) { uint32_t v; memcpy(&v, &g_rom[a - ROM_BASE], 4); return v; }
+    if (a - UART_BASE < 0x10000 && g_use16550)
+        return (a - UART_BASE) - 0x1000 < 0x20 ? g_u16.read(((a - UART_BASE) - 0x1000) >> 2) : 0;
+    if (a - UART_BASE < 0x10000) return g_uart.read(a - UART_BASE, resp);
+    if (a - GPIO_BASE < 0x10000) return g_gpio.read(a - GPIO_BASE);
+    if (in_qspi(a)) return g_qspi.read(a - QSPI_BASE, resp);
+    if (a - SIMCTL_BASE < 0x100) return simctl_read(a - SIMCTL_BASE);
+    resp = 3;
+    g_p_decerr++;
+    TBLOG("pBus DECERR read 0x%08x", addr);
+    return 0xDEC0DE1C;
+}
+
+static int pbus_write(uint32_t addr, uint32_t data, uint8_t strb)
+{
+    uint32_t a = addr & ~3u;
+    if (a - ROM_BASE < ROM_SIZE) {
+        for (int i = 0; i < 4; i++) if (strb & (1 << i)) g_rom[a - ROM_BASE + i] = data >> (8 * i);
+        g_rom_writes++;
+        return 0;
+    }
+    if (a - UART_BASE < 0x10000 && g_use16550) {
+        if ((a - UART_BASE) - 0x1000 < 0x20 && (strb & 1)) g_u16.write(((a - UART_BASE) - 0x1000) >> 2, data & 0xFF);
+        return 0;
+    }
+    if (a - UART_BASE < 0x10000) return g_uart.write(a - UART_BASE, data, strb);
+    if (a - GPIO_BASE < 0x10000) { g_gpio.write(a - GPIO_BASE, data); return 0; }
+    if (in_qspi(a)) { g_qspi.write(a - QSPI_BASE, data, strb); return 0; }
+    if (a - SIMCTL_BASE < 0x100) { simctl_write(a - SIMCTL_BASE, data); return 0; }
+    g_p_decerr++;
+    TBLOG("pBus DECERR write 0x%08x data 0x%08x", addr, data);
+    return 3;
+}
+
+// ---------------------------------------------------------------------------
+// Master protocol checks
+// ---------------------------------------------------------------------------
+static uint64_t g_axi_viol = 0;
+
+static void violation(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void violation(const char *fmt, ...)
+{
+    g_axi_viol++;
+    if (g_axi_viol > 20) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "[TB] %10llu: AXI VIOLATION: ", (unsigned long long)g_cycle);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
+
+// VALID must stay asserted with a stable payload until READY (AXI A3.2.1)
+struct Hold {
+    const char *ch;
+    bool pend = false;
+    uint64_t payload = 0;
+    void check(bool valid, bool ready, uint64_t pl) {
+        if (pend && !valid)
+            violation("%s: VALID dropped before READY (payload 0x%llx)", ch, (unsigned long long)payload);
+        else if (pend && pl != payload)
+            violation("%s: payload changed while waiting for READY (0x%llx -> 0x%llx)", ch,
+                      (unsigned long long)payload, (unsigned long long)pl);
+        pend = valid && !ready;
+        payload = pl;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// pBus: AXI4-Lite slave
+// ---------------------------------------------------------------------------
+struct LiteRsp { int delay; uint32_t data; int resp; };
+
+struct PBus {
+    std::deque<LiteRsp> r, b;
+    std::deque<uint32_t> aw;
+    std::deque<std::pair<uint32_t, uint8_t>> w;
+    int lat = 2;
+    int aw_mode = 0;
+    bool arready = false, awready = false, wready = false, rvalid = false, bvalid = false;
+    uint64_t reads = 0, writes = 0, w_before_aw = 0;
+    Hold h_ar{"pBus AR"}, h_aw{"pBus AW"}, h_w{"pBus W"};
+
+    void drive(Vvexii_axi *t) {
+        arready = r.size() < 2 && !jit_stall(30);
+        awready = aw.size() < 2 && !jit_stall(30) && (aw_mode == 0 || w.size() > aw.size());
+        wready = w.size() < 2 && !jit_stall(30);
+        rvalid = !r.empty() && r.front().delay <= 0;
+        bvalid = !b.empty() && b.front().delay <= 0;
+        t->m_axi_periph_arready = arready;
+        t->m_axi_periph_awready = awready;
+        t->m_axi_periph_wready = wready;
+        t->m_axi_periph_rvalid = rvalid;
+        t->m_axi_periph_rdata = rvalid ? r.front().data : 0;
+        t->m_axi_periph_rresp = rvalid ? r.front().resp : 0;
+        t->m_axi_periph_bvalid = bvalid;
+        t->m_axi_periph_bresp = bvalid ? b.front().resp : 0;
+    }
+    // Sample the handshakes of the current cycle (before the rising edge)
+    void sample(Vvexii_axi *t) {
+        h_ar.check(t->m_axi_periph_arvalid, arready, t->m_axi_periph_araddr);
+        h_aw.check(t->m_axi_periph_awvalid, awready, t->m_axi_periph_awaddr);
+        h_w.check(t->m_axi_periph_wvalid, wready, ((uint64_t)t->m_axi_periph_wstrb << 32) | t->m_axi_periph_wdata);
+        if (t->m_axi_periph_arvalid && arready) {
+            uint32_t a = t->m_axi_periph_araddr;
+            if (g_u16.stat_on) {
+                g_win_ar++;
+                if (t->m_axi_periph_arprot & 4) g_win_ar_prot_i++;
+                if (a - UART_BASE < 0x10000) g_win_ar_uart++;
+                else if (a - ROM_BASE < ROM_SIZE) { if (a < g_rom_text_end) g_win_ar_text++; else g_win_ar_romdata++; }
+                else g_win_ar_other++;
+            }
+            int resp; uint32_t d = pbus_read(a, resp);
+            bus_log("pBus AR 0x%08x -> 0x%08x resp %u", a, d, resp);
+            r.push_back({lat - 1 + jit_delay(6) + (in_qspi(a) ? (int)g_qspi_axi_cycles : 0), d, resp});
+            reads++;
+        }
+        if (rvalid && t->m_axi_periph_rready) r.pop_front();
+        bool aw_hs = t->m_axi_periph_awvalid && awready, w_hs = t->m_axi_periph_wvalid && wready;
+        if (w_hs && !aw_hs && aw.size() <= w.size()) w_before_aw++;
+        if (aw_hs) { aw.push_back(t->m_axi_periph_awaddr); if (g_u16.stat_on) g_win_aw++; }
+        if (w_hs) w.push_back({t->m_axi_periph_wdata, t->m_axi_periph_wstrb});
+        if (bvalid && t->m_axi_periph_bready) b.pop_front();
+        while (!aw.empty() && !w.empty()) {
+            bus_log("pBus AW 0x%08x W 0x%08x strb %x", aw.front(), w.front().first, w.front().second);
+            int resp = pbus_write(aw.front(), w.front().first, w.front().second);
+            b.push_back({lat - 1 + jit_delay(6) + (in_qspi(aw.front()) ? (int)g_qspi_axi_cycles : 0), 0, resp});
+            aw.pop_front(); w.pop_front();
+            writes++;
+        }
+    }
+    void age() {
+        if (!r.empty() && r.front().delay > 0) r.front().delay--;
+        if (!b.empty() && b.front().delay > 0) b.front().delay--;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// mBus: AXI4 slave, MIG-like DDR model
+// ---------------------------------------------------------------------------
+static uint32_t beat_addr(uint32_t start, unsigned beat, int burst, int len)
+{
+    if (burst == 0) return start & ~3u;
+    if (burst == 2) {
+        uint32_t bytes = (len + 1) * 4;
+        uint32_t base = start & ~(bytes - 1);
+        return base + ((start - base + beat * 4) & (bytes - 1));
+    }
+    return (start & ~3u) + beat * 4;
+}
+
+static bool in_ddr(uint32_t a) { return a - DDR_BASE < DDR_SIZE; }
+
+struct RBurst { std::vector<uint32_t> data; int id, resp; size_t beat = 0; int delay; uint32_t addr; };
+struct WAddr { uint32_t addr; int len, burst, id; };
+struct WBeat { uint32_t data; uint8_t strb; bool last; };
+struct BRsp { int id, resp, delay; };
+
+struct MBus {
+    std::deque<RBurst> rq;
+    std::deque<WAddr> awq;
+    std::deque<WBeat> wq;
+    std::deque<BRsp> bq;
+    int lat = 12;
+    int aw_mode = 0;
+    bool w_needs_aw = false, r_ooo = false;
+    int cur = -1;                         // index in rq of the burst being returned
+    bool arready = false, awready = false, wready = false, rvalid = false, bvalid = false;
+    uint64_t reads = 0, writes = 0, w_before_aw = 0, aw_after_wlast = 0, ooo = 0, decerr = 0;
+    uint64_t ids_seen = 0;
+    size_t max_rq = 0;                    // most read bursts outstanding at once
+    Hold h_ar{"mBus AR"}, h_aw{"mBus AW"}, h_w{"mBus W"};
+
+    // W bursts in wq: completed (WLAST seen) and started
+    void wbursts(size_t &done, size_t &started) const {
+        done = 0; bool partial = false;
+        for (auto &b : wq) { if (b.last) { done++; partial = false; } else partial = true; }
+        started = done + (partial ? 1 : 0);
+    }
+    int pick() {
+        if (cur >= 0) return cur;
+        if (rq.empty()) return -1;
+        if (!r_ooo) return rq.front().delay <= 0 ? 0 : -1;
+        // first burst of every ID whose latency elapsed; random choice
+        std::vector<int> cand; uint32_t seen = 0;
+        for (size_t i = 0; i < rq.size(); i++) {
+            uint32_t m = 1u << (rq[i].id & 31);
+            if (seen & m) continue;
+            seen |= m;
+            if (rq[i].delay <= 0) cand.push_back((int)i);
+        }
+        if (cand.empty()) return -1;
+        int c = cand[g_rng() % cand.size()];
+        if (c != 0) ooo++;
+        return c;
+    }
+    void drive(Vvexii_axi *t) {
+        size_t done, started; wbursts(done, started);
+        arready = rq.size() < 8 && !jit_stall(30);
+        bool aw_ok = aw_mode == 0 || (aw_mode == 1 ? started > awq.size() : done > awq.size());
+        awready = awq.size() < 8 && !jit_stall(30) && aw_ok;
+        wready = wq.size() < 64 && !jit_stall(30) && (!w_needs_aw || !awq.empty());
+        cur = pick();
+        rvalid = cur >= 0 && !jit_stall(20);
+        t->m_axi_mem_arready = arready;
+        t->m_axi_mem_awready = awready;
+        t->m_axi_mem_wready = wready;
+        t->m_axi_mem_rvalid = rvalid;
+        if (rvalid) {
+            RBurst &rb = rq[cur];
+            t->m_axi_mem_rdata = rb.data[rb.beat];
+            t->m_axi_mem_rresp = rb.resp;
+            t->m_axi_mem_rid = rb.id;
+            t->m_axi_mem_rlast = rb.beat + 1 == rb.data.size();
+        } else {
+            t->m_axi_mem_rdata = 0; t->m_axi_mem_rresp = 0; t->m_axi_mem_rid = 0; t->m_axi_mem_rlast = 0;
+        }
+        bvalid = !bq.empty() && bq.front().delay <= 0;
+        t->m_axi_mem_bvalid = bvalid;
+        t->m_axi_mem_bid = bvalid ? bq.front().id : 0;
+        t->m_axi_mem_bresp = bvalid ? bq.front().resp : 0;
+    }
+    void check_ax(const char *ch, uint32_t addr, int len, int size, int burst, int id, int cache, int prot, int lock) {
+        if (size != 2) violation("%s: AxSIZE %d != 2 (32-bit), addr 0x%08x", ch, size, addr);
+        if (burst != 1 && burst != 2) violation("%s: AxBURST %d unsupported, addr 0x%08x", ch, burst, addr);
+        if (burst == 1 && ((addr & 0xFFF) + (len + 1) * 4) > 0x1000) violation("%s: INCR burst crosses 4 KB: addr 0x%08x len %d", ch, addr, len);
+        if (burst == 2 && (len != 1 && len != 3 && len != 7 && len != 15)) violation("%s: WRAP len %d, addr 0x%08x", ch, len, addr);
+        if (id & 0xC) violation("%s: ID 0x%x uses bits [3:2], addr 0x%08x", ch, id, addr);
+        if (cache != 3 || prot != 0 || lock != 0) violation("%s: AxCACHE/PROT/LOCK %d/%d/%d not constant, addr 0x%08x", ch, cache, prot, lock, addr);
+        ids_seen |= 1ull << (id & 63);
+    }
+    void sample(Vvexii_axi *t, uint64_t &first_ifetch, int ifetch_id) {
+        h_ar.check(t->m_axi_mem_arvalid, arready,
+                   ((uint64_t)t->m_axi_mem_arid << 48) | ((uint64_t)t->m_axi_mem_arlen << 40) |
+                   ((uint64_t)t->m_axi_mem_arburst << 36) | ((uint64_t)t->m_axi_mem_arsize << 32) | t->m_axi_mem_araddr);
+        h_aw.check(t->m_axi_mem_awvalid, awready,
+                   ((uint64_t)t->m_axi_mem_awid << 48) | ((uint64_t)t->m_axi_mem_awlen << 40) |
+                   ((uint64_t)t->m_axi_mem_awburst << 36) | ((uint64_t)t->m_axi_mem_awsize << 32) | t->m_axi_mem_awaddr);
+        h_w.check(t->m_axi_mem_wvalid, wready,
+                  ((uint64_t)t->m_axi_mem_wlast << 36) | ((uint64_t)t->m_axi_mem_wstrb << 32) | t->m_axi_mem_wdata);
+        if (t->m_axi_mem_arvalid && arready) {
+            uint32_t a = t->m_axi_mem_araddr; int len = t->m_axi_mem_arlen, bu = t->m_axi_mem_arburst, id = t->m_axi_mem_arid;
+            check_ax("AR", a, len, t->m_axi_mem_arsize, bu, id, t->m_axi_mem_arcache, t->m_axi_mem_arprot, t->m_axi_mem_arlock);
+            bus_log("mBus AR 0x%08x id %u len %u burst %u", a, id, len, bu);
+            if (!first_ifetch && id == ifetch_id && in_ddr(a)) first_ifetch = g_cycle ? g_cycle : 1;
+            RBurst rb; rb.id = id; rb.resp = 0; rb.addr = a;
+            rb.delay = lat - 1 + jit_delay(24);
+            for (int i = 0; i <= len; i++) {
+                uint32_t ba = beat_addr(a, i, bu, len);
+                if (in_ddr(ba)) rb.data.push_back(g_ddr.rd32(ba - DDR_BASE));
+                else { rb.data.push_back(0xDEC0DE1C); rb.resp = 3; }
+            }
+            if (rb.resp) { decerr++; TBLOG("mBus DECERR read 0x%08x len %d", a, len); }
+            rq.push_back(std::move(rb));
+            max_rq = std::max(max_rq, rq.size());
+            reads++;
+        }
+        if (rvalid && t->m_axi_mem_rready) {
+            RBurst &rb = rq[cur];
+            if (++rb.beat == rb.data.size()) { rq.erase(rq.begin() + cur); cur = -1; }
+        }
+        bool aw_hs = t->m_axi_mem_awvalid && awready, w_hs = t->m_axi_mem_wvalid && wready;
+        if (w_hs) {
+            size_t done, started; wbursts(done, started);
+            // a beat that starts a new burst whose AW is not yet accepted
+            bool new_burst = started == done;
+            if (new_burst && !aw_hs && awq.size() <= done) w_before_aw++;
+        }
+        if (aw_hs) {
+            int len = t->m_axi_mem_awlen;
+            check_ax("AW", t->m_axi_mem_awaddr, len, t->m_axi_mem_awsize, t->m_axi_mem_awburst, t->m_axi_mem_awid,
+                     t->m_axi_mem_awcache, t->m_axi_mem_awprot, t->m_axi_mem_awlock);
+            size_t done, started; wbursts(done, started);
+            if (done > awq.size()) aw_after_wlast++;
+            bus_log("mBus AW 0x%08x id %u len %u burst %u", t->m_axi_mem_awaddr, t->m_axi_mem_awid, len, t->m_axi_mem_awburst);
+            awq.push_back({t->m_axi_mem_awaddr, len, (int)t->m_axi_mem_awburst, (int)t->m_axi_mem_awid});
+            writes++;
+        }
+        if (w_hs) wq.push_back({t->m_axi_mem_wdata, (uint8_t)t->m_axi_mem_wstrb, (bool)t->m_axi_mem_wlast});
+        if (bvalid && t->m_axi_mem_bready) bq.pop_front();
+        // apply complete bursts: AW[i] <-> i-th W burst
+        while (!awq.empty()) {
+            size_t n = 0;
+            while (n < wq.size() && !wq[n].last) n++;
+            if (n == wq.size()) {
+                if (wq.size() > (size_t)awq.front().len + 1)
+                    violation("mBus W: more beats than AWLEN+1 without WLAST (len %d, beats %zu)", awq.front().len, wq.size());
+                break;
+            }
+            n++;
+            WAddr aw = awq.front();
+            if ((int)n != aw.len + 1) violation("mBus W: burst of %zu beats for AWLEN+1 = %d", n, aw.len + 1);
+            int resp = 0;
+            for (size_t i = 0; i < n; i++) {
+                uint32_t ba = beat_addr(aw.addr, i, aw.burst, aw.len);
+                if (!in_ddr(ba)) { resp = 3; continue; }
+                for (int k = 0; k < 4; k++)
+                    if (wq[i].strb & (1u << k)) g_ddr.wr8(ba - DDR_BASE + k, (wq[i].data >> (8 * k)) & 0xFF);
+            }
+            if (resp) { decerr++; TBLOG("mBus DECERR write 0x%08x", aw.addr); }
+            bq.push_back({aw.id, resp, lat - 1 + jit_delay(24)});
+            wq.erase(wq.begin(), wq.begin() + n);
+            awq.pop_front();
+        }
+    }
+    void age() {
+        for (auto &r : rq) if (r.delay > 0) r.delay--;
+        if (!bq.empty() && bq.front().delay > 0) bq.front().delay--;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// UART RX feeder: raw stream or uart_load.py host model
+// ---------------------------------------------------------------------------
+struct RxFeeder {
+    std::vector<uint8_t> data;
+    size_t pos = 0;
+    bool proto = false, started = false, send_rest = false;
+    std::string after;
+    uint64_t cycles = 1760, next = 0, last_push = 0;
+    size_t cur = 0;                       // cursor in g_con
+    enum { WAIT_PROMPT, SEND_HDR, WAIT_K, SEND_PAYLOAD, WAIT_DOT, WAIT_RESULT, SEND_REST, DONE } st = WAIT_PROMPT;
+    size_t frame_start = 0, frame_end = 0, block_sent = 0;
+    int frames = 0, frames_ok = 0, frames_err = 0;
+    int oe_frame = -1; size_t oe_byte = 0;   // +rx_oe_at=<frame>:<payload byte>
+
+    bool seen(const char *pat) {
+        size_t p = g_con.find(pat, cur);
+        if (p == std::string::npos) return false;
+        cur = p + strlen(pat);
+        return true;
+    }
+    bool seen_line(const char *pat, std::string &line) {
+        size_t p = g_con.find(pat, cur);
+        if (p == std::string::npos) return false;
+        size_t nl = g_con.find('\n', p);
+        if (nl == std::string::npos) return false;
+        line = g_con.substr(p, nl - p);
+        while (!line.empty() && line.back() == '\r') line.pop_back();
+        cur = nl + 1;
+        return true;
+    }
+    bool send_byte() {
+        if (cycles == 0) { if (uart_rx_count() >= uart_rx_depth()) return false; }
+        else { if (g_cycle < next) return false; next = g_cycle + cycles; }
+        uart_rx_push(data[pos++]);
+        last_push = g_cycle;
+        if (proto && frames - 1 == oe_frame && pos == frame_start + 24 + oe_byte + 1) {
+            TBLOG("host: line overrun injected after payload byte %zu of frame %d", oe_byte, oe_frame);
+            uart_inject_oe();
+        }
+        return true;
+    }
+    void tick() {
+        if (data.empty() || st == DONE) return;
+        if (!proto) {
+            if (!started) {
+                if (after.empty() || seen(after.c_str())) { started = true; next = g_cycle; TBLOG("RX start (%zu bytes)", data.size()); }
+                else return;
+            }
+            if (pos < data.size()) send_byte(); else st = DONE;
+            return;
+        }
+        std::string line;
+        switch (st) {
+        case WAIT_PROMPT:
+            if (frame_start >= data.size()) {
+                st = DONE;
+                TBLOG("host: all %d frames sent (%d OK, %d rejected/CRC ERR)", frames, frames_ok, frames_err);
+                return;
+            }
+            if (!seen(after.c_str())) return;
+            if (frames > 0) TBLOG("host: prompt %llu cycles after the last RX byte", (unsigned long long)(g_cycle - last_push));
+            if (frame_start + 24 > data.size()) { TBLOG("host: truncated frame"); st = DONE; return; }
+            {
+                const uint8_t *h = &data[frame_start];
+                uint32_t size = h[8] | (h[9] << 8) | (h[10] << 16) | ((uint32_t)h[11] << 24);
+                uint32_t addr = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
+                frame_end = std::min(data.size(), frame_start + 24 + (size_t)size);
+                TBLOG("host: frame %d load=0x%08x size=%u", frames, addr, size);
+            }
+            cur = g_con.size();
+            pos = frame_start; next = g_cycle; st = SEND_HDR; frames++;
+            break;
+        case SEND_HDR:
+            send_byte();
+            if (pos == frame_start + 24) st = WAIT_K;
+            break;
+        case WAIT_K: {
+            size_t k = g_con.find('K', cur), e = g_con.find("E ", cur);
+            if (e != std::string::npos && (k == std::string::npos || e < k)) {
+                if (seen_line("E ", line)) {
+                    TBLOG("host: header rejected: %s", line.c_str());
+                    frames_err++; frame_start = frame_end;
+                    if (send_rest && pos < frame_end) { TBLOG("host: keeps sending the rest of the frame (%zu bytes)", frame_end - pos); st = SEND_REST; }
+                    else st = WAIT_PROMPT;
+                }
+            } else if (k != std::string::npos) {
+                cur = k + 1; TBLOG("host: 'K' received, sending payload"); block_sent = 0; st = SEND_PAYLOAD; uart_stat(true);
+            }
+            break;
+        }
+        case SEND_PAYLOAD:
+            if (pos >= frame_end) { st = WAIT_RESULT; break; }
+            {
+                std::string l2;
+                if (seen_line("E ", l2)) { TBLOG("host: aborted: %s", l2.c_str()); frames_err++; frame_start = frame_end; st = WAIT_PROMPT; uart_stat(false); break; }
+            }
+            if (send_byte() && ++block_sent == 65536) { block_sent = 0; st = WAIT_DOT; }
+            break;
+        case WAIT_DOT: {
+            size_t d = g_con.find('.', cur);
+            if (d != std::string::npos) { cur = d + 1; TBLOG("host: '.' received"); st = SEND_PAYLOAD; }
+            else if (seen_line("E ", line)) { TBLOG("host: aborted: %s", line.c_str()); frames_err++; frame_start = frame_end; st = WAIT_PROMPT; uart_stat(false); }
+            break;
+        }
+        case WAIT_RESULT:
+            if (g_con.size() > cur) uart_stat(false);
+            if (seen("OK\r\n")) { TBLOG("host: OK"); frames_ok++; frame_start = frame_end; st = WAIT_PROMPT; }
+            else if (seen("CRC ERR")) { TBLOG("host: CRC ERR"); frames_err++; frame_start = frame_end; st = WAIT_PROMPT; }
+            else if (seen_line("E ", line)) { TBLOG("host: aborted: %s", line.c_str()); frames_err++; frame_start = frame_end; st = WAIT_PROMPT; }
+            break;
+        case SEND_REST:
+            if (pos >= frame_end) { TBLOG("host: rest of the rejected frame sent"); cur = g_con.size(); st = WAIT_PROMPT; break; }
+            send_byte();
+            break;
+        case DONE: break;
+        }
+    }
+};
+static RxFeeder g_rx;
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+int main(int argc, char **argv)
+{
+    g_argc = argc; g_argv = argv;
+    Verilated::commandArgs(argc, argv);
+
+    std::string s;
+    if (!parg_str("rom", s)) { fprintf(stderr, "usage: %s +rom=<file> [...]\n", argv[0]); return 1; }
+    {
+        std::vector<uint8_t> img;
+        if (s.size() > 4 && s.substr(s.size() - 4) == ".mem") {
+            std::ifstream f(s);
+            if (!f) { TBLOG("cannot open %s", s.c_str()); return 1; }
+            std::string line;
+            while (std::getline(f, line)) {
+                if (line.empty() || line[0] == '@' || line[0] == '/') continue;
+                uint32_t w = strtoul(line.c_str(), nullptr, 16);
+                for (int i = 0; i < 4; i++) img.push_back(w >> (8 * i));
+            }
+        } else {
+            img = read_file(s);
+        }
+        if (img.size() > ROM_SIZE) { TBLOG("ROM image too big (%zu)", img.size()); return 1; }
+        std::copy(img.begin(), img.end(), g_rom.begin());
+        TBLOG("ROM %s (%zu bytes)", s.c_str(), img.size());
+    }
+
+    PBus pbus; MBus mbus;
+    if (parg_flag("jitter")) {
+        g_jitter = true;
+        uint32_t seed = (uint32_t)parg_u64("jitter", 1);
+        g_rng.seed(seed ? seed : 1);
+        TBLOG("AXI jitter enabled (seed %u)", seed ? seed : 1);
+    }
+    pbus.lat = (int)parg_u64("io_lat", 2);
+    pbus.aw_mode = (int)parg_u64("p_aw_mode", 0);
+    mbus.lat = (int)parg_u64("mem_lat", 12);
+    mbus.aw_mode = (int)parg_u64("m_aw_mode", 0);
+    mbus.w_needs_aw = parg_flag("m_w_needs_aw");
+    mbus.r_ooo = parg_flag("m_r_ooo");
+    TBLOG("pBus: latency %d, AW mode %d | mBus: latency %d, AW mode %d (%s), W needs AW %d, out-of-order R %d",
+          pbus.lat, pbus.aw_mode, mbus.lat, mbus.aw_mode,
+          mbus.aw_mode == 0 ? "independent" : mbus.aw_mode == 1 ? "AWREADY after the first W beat" : "AWREADY after WLAST",
+          (int)mbus.w_needs_aw, (int)mbus.r_ooo);
+    g_bus_log = parg_u64("bus_log", 0);
+    int ifetch_id = (int)parg_u64("ifetch_id", 0);
+
+    if (parg_str("rx", s)) {
+        g_rx.data = read_file(s);
+        g_rx.proto = parg_flag("rx_proto");
+        // like tools/uart_load.py: send the header only after the complete
+        // prompt line (the ROM is idle and silent from then on)
+        if (!parg_str("rx_after", g_rx.after) && g_rx.proto) g_rx.after = "Waiting for image on UART (h = help)\r\n";
+        g_rx.cycles = parg_u64("rx_cycles", 800);
+        g_rx.send_rest = parg_flag("rx_send_rest");
+        if (parg_str("rx_oe_at", s)) { size_t c = s.find(':'); g_rx.oe_frame = atoi(s.substr(0, c).c_str()); g_rx.oe_byte = strtoul(s.substr(c + 1).c_str(), nullptr, 0); }
+        TBLOG("RX %s (%zu bytes, %s, %llu cycles/byte)", s.c_str(), g_rx.data.size(),
+              g_rx.proto ? "host protocol" : "raw stream", (unsigned long long)g_rx.cycles);
+    }
+    g_uart.tx_cycles = g_u16.tx_cycles = parg_u64("tx_cycles", 800);
+    g_use16550 = parg_flag("uart16550");
+    g_rom_text_end = (uint32_t)parg_u64("rom_text_end", 0);
+    TBLOG("UART at 0x%08x: %s", UART_BASE, g_use16550 ? "AXI UART16550 (regs at +0x1000, stride 4, level irq)"
+                                                       : "AXI UART-Lite (pulse irq)");
+    g_echo = !parg_flag("quiet");
+    if (parg_str("txlog", s)) g_txlog = fopen(s.c_str(), "w");
+    g_gpio.sw = (uint32_t)parg_u64("sw", 0);
+    if (g_gpio.sw) TBLOG("GPIO switches sw[3:0]=0x%x", g_gpio.sw & 0xF);
+    g_qspi_absent = parg_flag("qspi_absent");
+    g_qspi.byte_cycles = parg_u64("qspi_byte_cycles", 32);
+    g_qspi_axi_cycles = parg_u64("qspi_axi_cycles", 8);
+    if (parg_str("qspi_img", s)) {
+        uint32_t off = (uint32_t)parg_u64("qspi_off", 0x400000);
+        if (!g_qspi.flash.load(read_file(s), off)) { TBLOG("QSPI image does not fit"); return 1; }
+        TBLOG("QSPI flash: %s -> 0x%06x", s.c_str(), off);
+    }
+    if (g_qspi_absent) TBLOG("QSPI: controller absent, 0x%08x answers DECERR", QSPI_BASE);
+
+    uint64_t max_cycles = parg_u64("max_cycles", 50000000);
+    uint64_t post_cycles = parg_u64("post_cycles", 2000);
+    std::vector<std::string> expects = parg_all("expect");
+    std::vector<std::string> fail_on = parg_all("fail_on");
+    uint32_t chk_addr = 0;
+    std::vector<uint8_t> chk_data;
+    bool chk_on = false, chk_done = false, chk_fail = false;
+    if (parg_str("check_mem", s)) {
+        size_t c = s.find(':');
+        chk_addr = strtoul(s.substr(0, c).c_str(), nullptr, 0);
+        chk_data = read_file(s.substr(c + 1));
+        chk_on = true;
+    }
+
+    auto top = std::make_unique<Vvexii_axi>();
+    std::unique_ptr<VerilatedFstC> tfp;
+    uint64_t trace_start = parg_u64("trace_start", 0);
+    if (parg_str("trace", s)) {
+        Verilated::traceEverOn(true);
+        tfp.reset(new VerilatedFstC);
+        top->trace(tfp.get(), 99);
+        tfp->open(s.c_str());
+        TBLOG("FST trace %s from cycle %llu", s.c_str(), (unsigned long long)trace_start);
+    }
+    uint64_t tstamp = 0;
+    auto dump = [&]() { if (tfp && g_cycle >= trace_start) tfp->dump(tstamp); tstamp += 6154; };
+
+    top->aclk = 0;
+    top->aresetn = 0;
+    top->irq = 0;
+    pbus.drive(top.get()); mbus.drive(top.get());
+    top->eval();
+
+    size_t exp_idx = 0, exp_cursor = 0;
+    int64_t pass_at = -1;
+    bool fail = false;
+    const char *why = "";
+    uint64_t first_ifetch = 0;
+    bool tx_end_done = false;
+    std::string tx_end;
+    if (parg_str("tx_end", tx_end)) { std::string t; for (size_t i = 0; i < tx_end.size(); i++) { if (tx_end[i] == '\\' && i + 1 < tx_end.size()) { char c = tx_end[++i]; t.push_back(c == 'n' ? '\n' : c == 'r' ? '\r' : c); } else t.push_back(tx_end[i]); } tx_end = t; }
+    auto t0 = std::chrono::steady_clock::now();
+
+    for (g_cycle = 0; ; g_cycle++) {
+        if (g_cycle == 10) top->aresetn = 1;
+        // ---- before the rising edge: slave outputs, settle, sample ----
+        pbus.drive(top.get());
+        mbus.drive(top.get());
+        top->irq = ((g_use16550 ? g_u16.irq : g_uart.intr) ? 1u : 0u) | (g_irq_level >> 1);   // port bit 0 = irq[1]
+        top->eval();
+        dump();
+        if (top->aresetn) {
+            pbus.sample(top.get());
+            mbus.sample(top.get(), first_ifetch, ifetch_id);
+        }
+        // ---- rising edge ----
+        top->aclk = 1;
+        top->eval();
+        dump();
+        pbus.age();
+        mbus.age();
+        if (g_use16550) g_u16.tick(); else g_uart.tick();
+        g_qspi.tick();
+        g_rx.tick();
+        top->aclk = 0;
+
+        if (!tx_end_done && first_ifetch) {
+            tx_end_done = true;
+            bool busy = g_use16550 ? (!g_u16.txf.empty() || g_u16.tx_shift >= 0) : (!g_uart.txf.empty() || g_uart.tx_shift >= 0);
+            std::string tail = g_con.substr(g_con.size() > 40 ? g_con.size() - 40 : 0);
+            for (auto &c : tail) if (c == '\r' || c == '\n') c = '|';
+            TBLOG("first instruction fetch from DDR: UART TX %s, console ends with \"%s\"", busy ? "BUSY" : "idle (TEMT)", tail.c_str());
+            if (!tx_end.empty()) {
+                bool ok = !busy && g_con.size() >= tx_end.size() && g_con.compare(g_con.size() - tx_end.size(), tx_end.size(), tx_end) == 0;
+                if (!ok) { fail = true; why = "TX not drained before the jump"; }
+                else TBLOG("tx_end: last character left the UART before the jump");
+            }
+        }
+        if (chk_on && !chk_done && first_ifetch) {
+            chk_done = true;
+            size_t bad = 0, first = (size_t)-1;
+            for (size_t k = 0; k < chk_data.size(); k++)
+                if (g_ddr.rd8(chk_addr - DDR_BASE + k) != chk_data[k]) { if (first == (size_t)-1) first = k; bad++; }
+            if (bad) { chk_fail = true; TBLOG("check_mem: MISMATCH %zu bytes, first at 0x%08zx", bad, chk_addr + first); }
+            else TBLOG("check_mem: DDR model holds the image (%zu bytes @0x%08x) at the first instruction fetch from DDR",
+                       chk_data.size(), chk_addr);
+        }
+        while (exp_idx < expects.size()) {
+            size_t p = g_con.find(expects[exp_idx], exp_cursor);
+            if (p == std::string::npos) break;
+            TBLOG("expect[%zu] seen: \"%s\"", exp_idx, expects[exp_idx].c_str());
+            exp_cursor = p + expects[exp_idx].size();
+            exp_idx++;
+            if (exp_idx == expects.size()) pass_at = g_cycle + post_cycles;
+        }
+        for (auto &f : fail_on)
+            if (g_con.find(f) != std::string::npos) { fail = true; why = "fail_on text seen"; TBLOG("fail_on \"%s\" seen", f.c_str()); }
+        if (chk_fail) { fail = true; why = "check_mem mismatch"; }
+        if (fail || g_finish) break;
+        if (pass_at >= 0 && g_cycle >= (uint64_t)pass_at) break;
+        if (g_cycle >= max_cycles) { fail = true; why = "timeout (max_cycles)"; break; }
+    }
+
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    TBLOG("cycles=%llu wall=%.1f s (%.0f kHz)", (unsigned long long)g_cycle, secs, g_cycle / secs / 1e3);
+    TBLOG("pBus: reads=%llu writes=%llu (ROM/BRAM writes=%llu) W-before-AW=%llu DECERR=%llu",
+          (unsigned long long)pbus.reads, (unsigned long long)pbus.writes, (unsigned long long)g_rom_writes,
+          (unsigned long long)pbus.w_before_aw, (unsigned long long)g_p_decerr);
+    TBLOG("mBus: AR=%llu AW=%llu W-before-AW bursts=%llu AW-after-WLAST=%llu out-of-order R bursts=%llu max outstanding R=%zu DECERR=%llu IDs seen=0x%llx",
+          (unsigned long long)mbus.reads, (unsigned long long)mbus.writes, (unsigned long long)mbus.w_before_aw,
+          (unsigned long long)mbus.aw_after_wlast, (unsigned long long)mbus.ooo, mbus.max_rq, (unsigned long long)mbus.decerr,
+          (unsigned long long)mbus.ids_seen);
+    TBLOG("UART: tx=%zu rx_pops=%llu rx_overruns=%llu tx_drops=%llu irq_pulses=%llu rx_empty_reads=%llu",
+          g_con.size(), (unsigned long long)g_uart.pops, (unsigned long long)g_uart.rx_overruns,
+          (unsigned long long)g_uart.tx_drops, (unsigned long long)g_uart.irq_pulses,
+          (unsigned long long)g_uart.err_rd_empty);
+    if (g_use16550)
+        TBLOG("UART16550: rx_pops=%llu rx_overruns=%llu irq_rises=%llu IER=0x%02x LCR=0x%02x FCR=0x%02x",
+              (unsigned long long)g_u16.pops, (unsigned long long)g_u16.rx_overruns,
+              (unsigned long long)g_u16.irq_rises, g_u16.ier, g_u16.lcr, g_u16.fcr);
+    if (g_u16.stat_pops > 1)
+        TBLOG("UART payload RX: %llu bytes, %.1f cycles/byte avg, max gap %llu cycles, max RX FIFO fill %llu",
+              (unsigned long long)g_u16.stat_pops,
+              (double)(g_u16.last_pop - g_u16.first_pop) / (g_u16.stat_pops - 1),
+              (unsigned long long)g_u16.max_gap, (unsigned long long)g_u16.max_fill);
+    if (g_u16.stat_pops > 1) {
+        double n = (double)g_u16.stat_pops;
+        TBLOG("pBus per payload byte: AR %.2f (UART %.2f, ROM .text fetch %.2f, ROM data %.2f, other %.2f; "
+              "ARPROT[2]=instr %.2f), AW %.2f [ROM .text end 0x%x]",
+              g_win_ar / n, g_win_ar_uart / n, g_win_ar_text / n, g_win_ar_romdata / n, g_win_ar_other / n,
+              g_win_ar_prot_i / n, g_win_aw / n, g_rom_text_end);
+    }
+    TBLOG("GPIO: led[3:1]=0x%x", g_gpio.data2);
+    TBLOG("AXI protocol violations by the masters: %llu", (unsigned long long)g_axi_viol);
+    if (fail) {
+        TBLOG("state: pBus r=%zu aw=%zu w=%zu b=%zu | mBus rq=%zu awq=%zu wq=%zu bq=%zu",
+              pbus.r.size(), pbus.aw.size(), pbus.w.size(), pbus.b.size(),
+              mbus.rq.size(), mbus.awq.size(), mbus.wq.size(), mbus.bq.size());
+        TBLOG("state: pBus arvalid=%d awvalid=%d wvalid=%d rready=%d bready=%d araddr=0x%08x awaddr=0x%08x",
+              top->m_axi_periph_arvalid, top->m_axi_periph_awvalid, top->m_axi_periph_wvalid,
+              top->m_axi_periph_rready, top->m_axi_periph_bready, top->m_axi_periph_araddr, top->m_axi_periph_awaddr);
+        TBLOG("state: mBus arvalid=%d awvalid=%d wvalid=%d rready=%d bready=%d araddr=0x%08x awaddr=0x%08x",
+              top->m_axi_mem_arvalid, top->m_axi_mem_awvalid, top->m_axi_mem_wvalid,
+              top->m_axi_mem_rready, top->m_axi_mem_bready, top->m_axi_mem_araddr, top->m_axi_mem_awaddr);
+    }
+    if (g_axi_viol && !fail) { fail = true; why = "AXI protocol violation"; }
+    if (chk_on && !chk_done && !fail) { fail = true; why = "check_mem: no instruction fetch from DDR"; }
+    if (g_finish && g_finish_code != 0 && !fail) { fail = true; why = "simctl exit code != 0"; }
+    if (!fail && !g_finish && exp_idx < expects.size()) { fail = true; why = "not all expects seen"; }
+    if (!fail && !g_finish && expects.empty()) { fail = true; why = "no pass condition"; }
+    if (exp_idx < expects.size()) TBLOG("missing expect[%zu]: \"%s\"", exp_idx, expects[exp_idx].c_str());
+
+    if (tfp) tfp->close();
+    top->final();
+    if (g_txlog) fclose(g_txlog);
+    fflush(stdout);
+    if (fail) { TBLOG("RESULT: FAIL (%s)", why); return 1; }
+    TBLOG("RESULT: PASS");
+    return 0;
+}

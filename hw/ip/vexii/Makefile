@@ -56,6 +56,8 @@ NETLIST_TXT = $(RTL_DIR)/$(NETLIST).gen.txt
 RAMS_V      = src/vexii_rams.v
 # Vivado IP top: AXI wrapper around the netlist
 WRAPPER_V   = src/vexii_axi.v
+# Block design hooks of the IP (irq sensitivity check)
+BD_HOOKS    = src/bd/bd.tcl
 REPO_DIR    = repo
 IP_XML      = $(REPO_DIR)/component.xml
 
@@ -183,7 +185,7 @@ lint-netlist: $(NETLIST_V) $(RAMS_V)
 # throw-away packaging project) never land next to the tracked sources.
 ip: $(IP_XML)
 
-$(IP_XML): $(WRAPPER_V) $(RAMS_V) $(NETLIST_V) package_ip.tcl
+$(IP_XML): $(WRAPPER_V) $(RAMS_V) $(NETLIST_V) $(BD_HOOKS) package_ip.tcl
 	rm -rf $(REPO_DIR)
 	mkdir -p $(BUILD_DIR) && cd $(BUILD_DIR) && $(VIVADO) -mode batch -nojournal -nolog -source $(CURDIR)/package_ip.tcl
 	@test -f $@

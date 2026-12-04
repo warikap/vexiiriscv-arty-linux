@@ -19,8 +19,13 @@
 //   (sideband hint) is not exported.
 // - m_axi_periph (AXI4-Lite, 32-bit): pBus, boot ROM and peripherals
 //   (0x0000_0000 and 0x9000_0000..0x9FFF_FFFF).
-// - irq[31:1]: level-high external interrupts, irq[n] is PLIC source n
-//   (PLIC source 0 does not exist, port bit 0 is tied to 0).
+// - irq[31:1]: active-high external interrupts, irq[n] is PLIC source n
+//   (PLIC source 0 does not exist, port bit 0 is tied to 0). The PLIC
+//   of VexiiRiscv has level gateways only (PlicGatewayActiveHigh): a pulse
+//   that arrives between claim and complete is lost (shown by
+//   'make -C hw/sim test-plic-lite'). Interrupt sources must therefore be
+//   level-sensitive (e.g. AXI UART16550 ip2intc_irpt), and the interface
+//   declares SENSITIVITY LEVEL_HIGH.
 // - The debug[7:0] output of the netlist is left unconnected.
 //-----------------------------------------------------------------
 `timescale 1ns / 1ps

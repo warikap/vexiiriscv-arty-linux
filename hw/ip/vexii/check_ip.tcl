@@ -83,7 +83,8 @@ foreach {pin type} {aclk clk aresetn rst irq intr} {
     expect_eq "pin $pin TYPE" [get_property TYPE [get_bd_pins cpu/$pin]] $type
 }
 set irq [get_bd_pins cpu/irq]
-puts "CHECK: irq LEFT=[get_property LEFT $irq] RIGHT=[get_property RIGHT $irq] SENSITIVITY=[get_property CONFIG.SENSITIVITY $irq]"
+puts "CHECK: irq LEFT=[get_property LEFT $irq] RIGHT=[get_property RIGHT $irq]"
+# level gateways only in the VexiiRiscv PLIC, see package_ip.tcl
 expect_eq "irq SENSITIVITY" [get_property CONFIG.SENSITIVITY $irq] LEVEL_HIGH
 
 #------------------------------------------------------------------

@@ -6,7 +6,7 @@
 ##
 ## Single clock domain: clk_wiz turns CLK100MHZ into the 200 MHz MIG sys_clk_i;
 ## the MIG ui_clk (81.25 MHz) clocks the whole SoC (VexiiRiscv, interconnect,
-## boot ROM, UART-Lite, GPIO, Quad SPI ext_spi_clk). The MIG S_AXI port is on
+## boot ROM, AXI UART16550, GPIO, Quad SPI ext_spi_clk). The MIG S_AXI port is on
 ## ui_clk as well, so there is no clock domain crossing and no clock converter.
 ## The CPU/peripheral reset follows ui_clk_sync_rst and init_calib_complete
 ## (proc_sys_reset on ui_clk).
@@ -19,7 +19,7 @@
 ## Board-level asynchronous I/O: no timing relation to any internal clock.
 ##   ck_rst      - reset button, MIG sys_rst (synchronised inside the MIG)
 ##   sw, btn     - slow switches/buttons, read by AXI GPIO (software polling)
-##   uart_txd_in - UART RX line, oversampled by UART-Lite
+##   uart_txd_in - UART RX line, 2-FF synchroniser (ASYNC_REG) in arty_vexii.v on ui_clk
 ##   led, uart_rxd_out - outputs with no external timing requirement
 ##   qspi_dq[2], qspi_dq[3] - constant 1 (WP#, HOLD#/RESET# inactive)
 set_false_path -from [get_ports {ck_rst sw[*] btn[*] uart_txd_in}]

@@ -1,13 +1,15 @@
-# vexiiriscv-arty-linux: stage 1 snapshot
+# vexiiriscv-arty-linux: stage 2-3 snapshot
 
 Linux-capable VexiiRiscv SoC on the Digilent Arty A7-35, built in stages.
-This commit is the state after **stage 1: VexiiRiscv generation, IP
-packaging and first simulation**.
+This commit is the state after **stage 2-3: Boot ROM, SoC simulation and
+block design with UART16550**.
 
-VexiiRiscv RV32IMA + S/U + Sv32 generated with vexiiriscv.soc.litex.SocGen
-at a pinned SHA (CLINT and PLIC inside), the committed netlist, an AXI
-wrapper packaged as a Vivado IP core, and a Verilator testbench of the
-netlist for reset vector, timer and fence.i.
+BRAM boot ROM with UART image loader, DDR test and a QSPI flash boot path
+with UART fallback; host tools uart_load.py and mk-flash-img.sh; Vivado
+block design (MIG DDR3, AXI UART16550, AXI GPIO, interconnect), top level
+with the boot ROM memory and its content check of the routed design; SoC
+simulation with AXI slave models, a QSPI flash model and UART, PLIC and
+timer tests.
 
 The complete documentation (README.md with build, flash and boot
 instructions, RESULTS.md) is in the latest commit of this repository.

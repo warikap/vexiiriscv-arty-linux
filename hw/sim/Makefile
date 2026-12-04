@@ -1,27 +1,57 @@
 ###################################################################
 #
-# Verilator simulation of the VexiiRiscv SoC netlist (VexiiArty) with
-# C++ slave models on pBus (AXI4-Lite: boot ROM, simulation control)
-# and mBus (AXI4: DDR), see tb/tb_main.cpp.
+# Verilator simulation of the VexiiRiscv SoC.
 #
-# Host packages: verilator (>= 5.0), g++, gcc-riscv64-unknown-elf
+# Two models:
+#   build/model_soc/Vvexii_axi   IP wrapper vexii_axi (hw/ip/vexii/src +
+#                                rtl) with C++ slave models: boot ROM,
+#                                UART16550 or UART-Lite (+irq), GPIO, AXI Quad SPI +
+#                                flash on pBus; MIG-like DDR on mBus
+#                                (tb/tb_soc.cpp)                  [E2.3]
+#   build/model/VVexiiArty       netlist top VexiiArty with a minimal
+#                                pBus/mBus model (tb/tb_main.cpp) [E1.1]
+#
+# Host packages: verilator (>= 5.0), g++, python3, gcc-riscv64-unknown-elf
 #
 # Targets:
-#   model          build build/model/VVexiiArty
-#   progs          test programs tests/e11/*.S -> build/prog/*.bin
-#   test-e11       all E1.1 tests below (negative ones are informative)
-#   test-e11-boot      first fetch after reset is pBus 0x0
-#   test-e11-mtime     CLINT mtime: 1 tick per cycle
-#   test-e11-fencei    code written to DDR via D$ runs after fence; fence.i
-#   test-e11-nofence   same without any fence (informative, rc 0)
-#   test-e11-fenceonly same with fence only (informative, rc 0)
-#   test-e11-evict     D$ written back by eviction, no fence.i (informative, rc 0)
+#   model-soc      build the wrapper model
+#   rom            boot ROM rebuilt from hw/bootrom into build/rom (only
+#                  to compare with the tracked hw/bootrom/bootrom.mem;
+#                  the tests run the tracked bootrom.mem)
+#   hello          hw/bootrom/examples/hello built into build/hello
+#   soc-progs      bare-metal test programs tests/{timer,plic}
+#   test           TESTS below + test-e11 (rc 0 = PASS)
+#   test-<name>    one test of TESTS (tests/run.sh <name>)
+#   model          build the E1.1 netlist model
+#   test-e11       E1.1 regression (netlist model)
 #   clean          remove build/
 #
+# TESTS (tests/run.sh):
+#   rom-banner       banner, misa, DDR test PASS, prompt, ROM = tracked .mem
+#   rom-hello        uart_load.py --dry-run hello frame -> K, OK, jump, hello
+#   rom-neg          bad header CRC / range / entry, bad payload CRC, then OK
+#   rom-qspi-fallback sw[0]=1: no controller (DECERR) and erased flash ->
+#                    message, UART prompt
+#   axi-w-before-aw  ROM + hello with random jitter, mBus slave accepting W
+#                    before AW (AWREADY after the first W beat / after WLAST),
+#                    out-of-order read data, pBus AW after W
+#   rom-load         ROM receive loop cost at pBus latency 2/8/16 (flow
+#                    controlled) and a 256 KB frame at 800 cycles/char + jitter
+#   timer            CLINT mtimecmp future/past, MTIP, M-mode trap, wfi, STIP
+#   plic             UART16550 RX/THRE level irq -> PLIC -> MEIP/SEIP, priority,
+#                    threshold, enable, claim/complete
+#   plic-lite        E2.3 part 1: UART-Lite pulse irq, lost pulse reproduction
+#
 # Parameters:
-#   TRACE=1        FST waveform per test in build/logs/<test>.fst
-#   BUS_LOG=n      print the first n bus transactions
-#   SIM_ARGS=...   extra plusargs
+#   TESTS="..."    subset of the tests
+#   JITTER=1       random AXI ready/valid delays in all tests
+#   TRACE=1        FST waveform per run in build/logs/<run>.fst
+#   UART_KIND=16550|lite  UART model (default 16550; lite = AXI UART-Lite for
+#                  the part 1 ROM src-7e6a0cfd, ROM_IMG=build/rom-7e6a0cfd/bootrom.mem)
+#   UART_CYCLES=n  cycles per UART byte (default 800 = 16550 divisor 5 =
+#                  1 Mbd at 81.25 MHz; lite: 1760 = 460800 bd)
+#   ROM_IMG=<file> ROM image for the rom-* tests (default: tracked bootrom.mem)
+#   BUS_LOG=n, SIM_ARGS=...  (E1.1 model)
 #
 ###################################################################
 
@@ -115,6 +145,64 @@ test-e11-fenceonly: $(MODEL) $(BUILD)/prog/fenceonly.bin
 
 test-e11-evict: $(MODEL) $(BUILD)/prog/evict.bin
 	$(call RUN,e11-evict,evict,+expect_log=0xa +expect_log=0xb +info)
+
+###################################################################
+# E2.3: SoC model on the IP wrapper vexii_axi
+###################################################################
+
+ROM_SRC     := $(TOP_DIR)/hw/bootrom
+WRAPPER     := $(IP_DIR)/src/vexii_axi.v
+SOC_DIR     := $(BUILD)/model_soc
+SOC_MODEL   := $(SOC_DIR)/Vvexii_axi
+SOC_TB      := tb/tb_soc.cpp tb/qspi_model.h
+JITTER      ?= 0
+UART_CYCLES ?=
+UART_KIND   ?= 16550
+ROM_IMG     ?= $(ROM_SRC)/bootrom.mem
+TESTS       ?= rom-banner rom-hello rom-neg rom-qspi-fallback rom-load axi-w-before-aw timer plic plic-lite
+
+SOC_VFLAGS := --cc --exe --build -j 0 -O3 --x-assign fast --x-initial fast \
+              --trace-fst --top-module vexii_axi -Wno-fatal -Wno-lint -Wno-style \
+              -CFLAGS "-O2 -std=c++17" -Mdir $(SOC_DIR) -o Vvexii_axi
+
+.PHONY: model-soc rom hello soc-progs test
+
+model-soc: $(SOC_MODEL)
+
+$(SOC_MODEL): $(SOC_TB) $(NETLIST) $(RAMS) $(WRAPPER)
+	@mkdir -p $(SOC_DIR)
+	$(VERILATOR) $(SOC_VFLAGS) $(RAMS) $(NETLIST) $(WRAPPER) $(abspath tb/tb_soc.cpp) > $(SOC_DIR).build.log 2>&1 \
+		|| { tail -40 $(SOC_DIR).build.log; exit 1; }
+	@echo "model: $@"
+
+# Boot ROM rebuilt from the sources into build/rom (hw/bootrom is not touched)
+rom: FORCE
+	$(MAKE) -s -C $(ROM_SRC) BUILD=$(BUILD)/rom \
+		$(BUILD)/rom/bootrom.bin $(BUILD)/rom/bootrom.mem
+
+hello: FORCE
+	$(MAKE) -s -C $(ROM_SRC)/examples/hello BUILD=$(BUILD)/hello $(BUILD)/hello/hello.elf $(BUILD)/hello/hello.bin
+
+SOC_PROGS  := timer plic plic_lite
+SOC_PFLAGS := -march=rv32ima_zicsr_zifencei -mabi=ilp32 -nostdlib -nostartfiles -static \
+              -T tests/soc.ld -Wl,--no-warn-rwx-segments
+
+define SOC_PROG_RULE
+$(BUILD)/prog/$(1).bin: tests/$(1)/$(1).S tests/soc.inc tests/soc.ld
+	@mkdir -p $(BUILD)/prog
+	$(CROSS)gcc $(SOC_PFLAGS) tests/$(1)/$(1).S -o $(BUILD)/prog/$(1).elf
+	$(CROSS)objcopy -O binary $(BUILD)/prog/$(1).elf $$@
+	$(CROSS)objdump -d -M no-aliases $(BUILD)/prog/$(1).elf > $(BUILD)/prog/$(1).lst
+endef
+$(foreach p,$(SOC_PROGS),$(eval $(call SOC_PROG_RULE,$(p))))
+
+soc-progs: $(foreach p,$(SOC_PROGS),$(BUILD)/prog/$(p).bin)
+
+test: $(addprefix test-,$(TESTS)) test-e11
+
+$(addprefix test-,$(TESTS)): test-%: FORCE
+	BUILD="$(BUILD)" MAKE="$(MAKE)" JITTER=$(JITTER) TRACE=$(TRACE) UART_CYCLES=$(UART_CYCLES) UART_KIND=$(UART_KIND) \
+	ROM_IMG="$(ROM_IMG)" tests/run.sh $*
 
 clean:
 	rm -rf $(BUILD)
