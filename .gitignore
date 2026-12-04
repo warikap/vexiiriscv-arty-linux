@@ -1,0 +1,29 @@
+# Yocto / kas
+build/
+poky/
+sstate-cache/
+downloads/
+
+# Vivado (project dir = FPGA_TOP inside each hw project, revisions)
+hw/ArtyVexii/arty_vexii/
+hw/*/rev/
+.Xil/
+*.jou
+*.log
+
+# VexiiRiscv upstream (fetched at pinned SHA), sbt outputs, packaged IP
+# (the generated netlist hw/ip/vexii/rtl/*.v IS committed)
+hw/ip/vexii/VexiiRiscv/
+hw/ip/vexii/build/
+hw/ip/vexii/repo/
+
+# build outputs
+hw/sim/build/
+hw/bootrom/build/
+hw/bootrom/examples/*/build/
+hw/bootrom/examples/*/*.bin
+sw/*/build/
+sw/*/upstream/
+
+# Python
+__pycache__/
