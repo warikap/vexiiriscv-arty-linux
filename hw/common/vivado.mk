@@ -165,7 +165,7 @@ JOBS ?= $$(( $(shell nproc) - 2 ))
 # xsa: export the hardware platform (XSA, without bitstream)
 # fsbl: build the Zynq-7000 FSBL from the XSA (needs Vitis xsct)
 # export: copy fsbl.elf and the bitstream as fpga.bin to EXPORT_DIR
-# program: load the bitstream into the FPGA over JTAG (volatile)
+# program: load the existing bitstream into the FPGA over JTAG (volatile, does not build it)
 # mcs: build the SPI flash image (.mcs/.prm): bitstream at 0x0 + optional FLASH_IMG
 # flash: write the .mcs into the configuration flash over JTAG and reboot the FPGA from it
 # vivado: open the project in the Vivado GUI
@@ -379,7 +379,11 @@ $(FSBL_ELF): $(XSA_FILE)
 
 # JTAG programming of the FPGA (volatile, lost on power cycle)
 # no file target: the board state is not a build product, so it always runs
-program: $(BIT_FILE)
+# - no prerequisites: it programs the bitstream that exists now and never starts the
+#   build chain (a project may have always-checked prerequisites, e.g. FORCE rules,
+#   in front of $(BIT_FILE)); run 'make fpga' first, a missing bitstream is an error
+program:
+	@test -f $(BIT_FILE) || { echo "ERROR: $(BIT_FILE) not found, build it with 'make fpga'"; exit 1; }
 	echo "open_hw_manager" > $(PROJ_DIR)/program.tcl
 	echo "connect_hw_server -url $(HW_SERVER)" >> $(PROJ_DIR)/program.tcl
 	$(call HW_OPEN_TARGET_TCL,$(PROJ_DIR)/program.tcl)

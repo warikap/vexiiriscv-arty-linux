@@ -2,9 +2,10 @@
 
 Both tools talk to the VexiiRiscv Arty A7-35 boot ROM (`hw/bootrom/`).
 Defaults: serial port `$ARTY_UART` (else `/dev/ttyUSB1`), baud
-`$ARTY_BAUD` (else 1000000, set by the boot ROM in the AXI UART16550:
-divisor 5 at 81.25 MHz, i.e. 1015625 bd, +1.56 %). Serial console:
-`picocom -b 1000000 /dev/serial/by-id/...`.
+`$ARTY_BAUD` (else 500000, set by the boot ROM in the AXI UART16550:
+divisor 10 at 81.25 MHz, i.e. 507812 bd, +1.56 %). The whole boot (ROM,
+OpenSBI, Linux) runs at this one rate, so a single session shows it all:
+`picocom -b 500000 /dev/serial/by-id/...`.
 
 ## uart_load.py
 
@@ -20,8 +21,8 @@ Linux built in, `FW_TEXT_START=0x80000000`), loaded at the default
 
 The ROM executes `fence; fence.i` and jumps to the entry in M-mode with
 interrupts disabled, `a0 = mhartid (0)`, `a1 = 0` (OpenSBI uses its built-in
-FDT). At 1000000 bd a ~6-7 MB payload takes about 70 s; use the QSPI path
-below for regular booting.
+FDT). At 500000 bd loading the Linux `fw_payload.bin` takes about 205 s;
+use the QSPI path below for regular booting.
 
 ## mk-flash-img.sh: boot from the SPI flash (sw[0] = 1)
 

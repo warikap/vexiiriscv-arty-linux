@@ -1,0 +1,6 @@
+Patches applied with 'git am' on top of upstream OpenSBI at OSBI_SHA (v1.4),
+see ../Makefile, target 'patch'.
+
+0001, 0002: upstream commits d1dad07c and 92e8affb (OpenSBI v1.5), needed
+to link with the bare-metal riscv64-unknown-elf binutils 2.42 (Ubuntu):
+no --exclude-libs, no .dynsym section without -pie.

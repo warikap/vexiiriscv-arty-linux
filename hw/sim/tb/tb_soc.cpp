@@ -40,9 +40,13 @@
 // Plusargs (UART / host model, see RxFeeder):
 //   +rx=<file> [+rx_proto] [+rx_after=<text>] [+rx_cycles=<n>] [+rx_send_rest]
 //                        (+rx_proto default rx_after: the complete prompt line incl. CR LF)
-//   +tx_cycles=<n>       cycles per TX byte (default 800 = 16550 divisor 5:
-//                        16 x 5 clocks per bit, 10 bits; UART-Lite 460800 bd = 1760)
-//   +rx_cycles=<n>       cycles per RX byte (default 800; 0 = flow controlled)
+//   +tx_cycles=<n>       fixed cycles per TX byte. Default for the UART16550: the
+//                        character time of the programmed line settings,
+//                        16 x divisor x bits (8N1, divisor 10 -> 1600 cycles =
+//                        507812 bd at 81.25 MHz); until a divisor is programmed
+//                        1600. UART-Lite default: 1760 (460800 bd)
+//   +rx_cycles=<n>       fixed cycles per RX byte (default: like TX, i.e. the
+//                        16550 character time; 0 = flow controlled)
 //   +txlog=<file>        copy of the console stream, +quiet: no echo to stdout
 //   +rx_oe_at=<frame>:<n> set the RX overrun flag after payload byte n of frame
 //   +tx_end=<text>       at the first instruction fetch from DDR the UART TX must
@@ -61,6 +65,12 @@
 //                        fetch from DDR (first mBus AR with ID +ifetch_id, default 0)
 //   +trace=<file.fst>    FST waveform (+trace_start=<cycle>)
 //   +bus_log=<n>         print the first n bus transactions
+//   +ddr_load=<addr>:<file>  repeatable: preload a binary into the DDR model
+//                        before reset (E4-VS: fw_payload.bin at 0x80000000)
+// Probe model only (build/model_soc_probe, -DVEXII_PROBE, tb/probe.vlt):
+//   +trap_log=<file>     one line per trap / xret / MTOPI read (cycle, cause,
+//                        privilege, PC); summary always on stderr
+//   +probe_max=<n>       limit of detailed lines in the trap log (default 100000)
 //
 // Protocol checks on the masters (always on): VALID held until READY with a
 // stable payload (AR/AW/W on both buses), W beat count vs AWLEN and WLAST,
@@ -87,6 +97,12 @@
 #include <vector>
 
 #include "Vvexii_axi.h"
+#ifdef VEXII_PROBE
+#include "Vvexii_axi___024root.h"
+#include "Vvexii_axi_vexii_axi.h"
+#include "Vvexii_axi_VexiiArty.h"
+#include "Vvexii_axi_VexiiRiscv.h"
+#endif
 #include "verilated.h"
 #include "verilated_fst_c.h"
 
@@ -284,24 +300,35 @@ static Uart g_uart;
 //   THRE (IER bit 1): TX FIFO empty; set on the empty edge and when ETBEI is
 //                     enabled with an empty FIFO; cleared by an IIR read that
 //                     reports it or by a THR write     IIR 0x2
-// IIR bits [7:6] = 11 with FIFOs enabled. The line rate in the model is the
-// +tx_cycles/+rx_cycles setting; the divisor is only logged.
+// IIR bits [7:6] = 11 with FIFOs enabled. Line rate: character time
+// 16 x (DLM:DLL) x (start + data + parity + stop bits) clocks, taken from the
+// registers at the start of every character (TX) / every host byte (RX),
+// unless +tx_cycles/+rx_cycles fix it.
 // ---------------------------------------------------------------------------
 struct Uart16550 {
     std::deque<uint8_t> rxf, txf;
     uint8_t ier = 0, lcr = 0, mcr = 0, scr = 0, dll = 0, dlm = 0, fcr = 0;
     bool fifo_en = false, oe = false, thre_ip = false;
     int tx_shift = -1;
-    uint64_t tx_busy = 0, tx_cycles = 800, last_rx_act = 0;
+    uint64_t tx_busy = 0, tx_cycles = 0, last_rx_act = 0;   // tx_cycles 0 = from the divisor
+    static constexpr uint64_t DEF_CHAR = 1600;             // before a divisor is programmed
     uint64_t rx_overruns = 0, pops = 0, irq_rises = 0;
+    uint64_t tx_chars = 0, tx_min = ~0ull, tx_max = 0;   // character times used for TX
     // RX pop statistics while stat_on (payload window of the host model)
     bool stat_on = false;
     uint64_t stat_pops = 0, first_pop = 0, last_pop = 0, max_gap = 0, max_fill = 0;
     bool irq = false;
 
+    unsigned divisor() const { return (unsigned)dlm << 8 | dll; }
+    unsigned char_bits() const {   // start + data + parity + stop (1.5 stop bits counted as 2)
+        return 1 + 5 + (lcr & 3) + ((lcr & 8) ? 1 : 0) + ((lcr & 4) ? 2 : 1);
+    }
+    // clocks per character of the programmed line settings
+    uint64_t line_char() const { return divisor() ? 16ull * divisor() * char_bits() : DEF_CHAR; }
+    uint64_t char_cycles() const { return tx_cycles ? tx_cycles : line_char(); }
     unsigned trigger() const { static const unsigned t[4] = {1, 4, 8, 14}; return fifo_en ? t[fcr >> 6] : 1; }
     unsigned depth() const { return fifo_en ? 16 : 1; }
-    bool cti() const { return !rxf.empty() && g_cycle - last_rx_act > 4 * tx_cycles; }
+    bool cti() const { return !rxf.empty() && g_cycle - last_rx_act > 4 * char_cycles(); }
     uint8_t lsr() const {
         bool temt = txf.empty() && tx_shift < 0;
         return (rxf.empty() ? 0 : 1) | (oe ? 2 : 0) | (txf.empty() ? 0x20 : 0) | (temt ? 0x40 : 0);
@@ -370,9 +397,12 @@ struct Uart16550 {
             if (v & 4) { txf.clear(); }
             break;
         case 3:
-            if ((lcr & 0x80) && !(v & 0x80))
-                TBLOG("UART16550: divisor %u, LCR 0x%02x", (unsigned)(dlm << 8 | dll), v);
-            lcr = v;
+            {
+                bool log = (lcr & 0x80) && !(v & 0x80);
+                lcr = v;
+                if (log) TBLOG("UART16550: divisor %u, LCR 0x%02x, %llu cycles/char%s", divisor(), v,
+                               (unsigned long long)char_cycles(), tx_cycles ? " (fixed by +tx_cycles)" : "");
+            }
             break;
         case 4: mcr = v; break;
         case 7: scr = v; break;
@@ -383,7 +413,8 @@ struct Uart16550 {
         if (tx_shift >= 0 && --tx_busy == 0) { con_putc((char)tx_shift); tx_shift = -1; }
         if (tx_shift < 0 && !txf.empty()) {
             tx_shift = txf.front(); txf.pop_front();
-            tx_busy = tx_cycles ? tx_cycles : 1;
+            tx_busy = char_cycles();
+            tx_chars++; tx_min = std::min(tx_min, tx_busy); tx_max = std::max(tx_max, tx_busy);
             if (txf.empty()) thre_ip = true;            // FIFO became empty
         }
         bool n = iir_id() != 0x1;
@@ -399,6 +430,8 @@ static void uart_inject_oe() { if (g_use16550) { g_u16.oe = true; g_u16.rx_overr
 static bool uart_rx_push(uint8_t b) { return g_use16550 ? g_u16.rx_push(b) : g_uart.rx_push(b); }
 static size_t uart_rx_count() { return g_use16550 ? g_u16.rxf.size() : g_uart.rxf.size(); }
 static size_t uart_rx_depth() { return g_use16550 ? g_u16.depth() : 16; }
+// host line rate when +rx_cycles is not given: the 16550 character time, UART-Lite 1760
+static uint64_t uart_line_char() { return g_use16550 ? g_u16.line_char() : 1760; }
 
 // ---------------------------------------------------------------------------
 // AXI GPIO (dual channel): channel 1 = sw[3:0] inputs, channel 2 = led[3:1]
@@ -798,6 +831,8 @@ struct RxFeeder {
     bool proto = false, started = false, send_rest = false;
     std::string after;
     uint64_t cycles = 1760, next = 0, last_push = 0;
+    bool auto_rate = false;               // cycles follow the UART line settings
+    uint64_t rate_min = ~0ull, rate_max = 0;   // byte intervals used (rate limited mode)
     size_t cur = 0;                       // cursor in g_con
     enum { WAIT_PROMPT, SEND_HDR, WAIT_K, SEND_PAYLOAD, WAIT_DOT, WAIT_RESULT, SEND_REST, DONE } st = WAIT_PROMPT;
     size_t frame_start = 0, frame_end = 0, block_sent = 0;
@@ -822,7 +857,12 @@ struct RxFeeder {
     }
     bool send_byte() {
         if (cycles == 0) { if (uart_rx_count() >= uart_rx_depth()) return false; }
-        else { if (g_cycle < next) return false; next = g_cycle + cycles; }
+        else {
+            if (g_cycle < next) return false;
+            uint64_t c = auto_rate ? uart_line_char() : cycles;
+            rate_min = std::min(rate_min, c); rate_max = std::max(rate_max, c);
+            next = g_cycle + c;
+        }
         uart_rx_push(data[pos++]);
         last_push = g_cycle;
         if (proto && frames - 1 == oe_frame && pos == frame_start + 24 + oe_byte + 1) {
@@ -910,6 +950,144 @@ struct RxFeeder {
 };
 static RxFeeder g_rx;
 
+#ifdef VEXII_PROBE
+// ---------------------------------------------------------------------------
+// Core probe (E4-VS): traps, xrets and MTOPI reads, sampled after every rising
+// edge from signals made public by tb/probe.vlt. Trap FSM states (VexiiArty.v):
+// 7 = TRAP_APPLY, 9 = XRET_APPLY; CSR FSM 1 = READ; REG_CSR_4016 = CSR 0xFB0
+// (mtopi) selected.
+// ---------------------------------------------------------------------------
+#define CORE(x) (t->rootp->vexii_axi->u_core->vexiis_0_logic_core->x)
+struct Probe {
+    FILE *log = nullptr;
+    uint64_t max_lines = 100000, lines = 0;
+    unsigned prev_trap = 0, prev_csr = 0;
+    // statistics
+    uint64_t traps = 0, irq_m[32] = {0}, irq_s[32] = {0}, exc_m[32] = {0}, exc_s[32] = {0};
+    uint64_t xret_to[4] = {0};
+    uint64_t mtopi_reads = 0, mtopi_zero = 0, mtopi_val[32] = {0};
+    // per M-mode interrupt trap: MTOPI reads until the first zero
+    bool in_mirq = false; unsigned mirq_code = 0; uint64_t mirq_cycle = 0;
+    unsigned mirq_reads = 0, mirq_nonzero = 0;
+    uint64_t mirq_traps = 0, mirq_no_read = 0, mirq_first_zero = 0, mirq_max_nonzero = 0, mirq_loops = 0;
+    uint64_t mirq_mismatch = 0;      // first MTOPI IID != mcause code
+    uint64_t mtip_rise = 0, mtip_rise_enabled = 0, mtip_lat_max = 0, mtip_lat_sum = 0, mtip_lat_n = 0;
+    bool prev_mtip = false; uint64_t mtip_since = 0; bool mtip_wait = false;
+    uint64_t mtip_stuck_max = 0;     // longest MTIP & MTIE & (priv < M or MIE) without a trap
+
+    void init() {
+        std::string f;
+        if (parg_str("trap_log", f)) log = fopen(f.c_str(), "w");
+        max_lines = parg_u64("probe_max", 100000);
+    }
+    void line(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+        if (!log || lines >= max_lines) return;
+        lines++;
+        va_list ap; va_start(ap, fmt);
+        fprintf(log, "%10llu ", (unsigned long long)g_cycle);
+        vfprintf(log, fmt, ap); fputc('\n', log);
+        va_end(ap);
+    }
+    void end_mirq() {
+        if (!in_mirq) return;
+        in_mirq = false;
+        if (mirq_reads == 0) mirq_no_read++;
+        if (mirq_nonzero > mirq_max_nonzero) mirq_max_nonzero = mirq_nonzero;
+        if (mirq_nonzero > 1) mirq_loops++;
+    }
+    void tick(Vvexii_axi *t) {
+        unsigned st = CORE(TrapPlugin_logic_harts_0_trap_fsm_stateReg);
+        unsigned priv = CORE(PrivilegedPlugin_logic_harts_0_privilege);
+        bool mtip = CORE(PrivilegedPlugin_logic_harts_0_m_ip_mtip);
+        bool mtie = CORE(PrivilegedPlugin_logic_harts_0_m_ie_mtie);
+        bool mie = CORE(PrivilegedPlugin_logic_harts_0_m_status_mie);
+        if (st == 7 && prev_trap != 7) {
+            bool irq = CORE(TrapPlugin_logic_harts_0_trap_fsm_buffer_trap_interrupt);
+            unsigned code = CORE(TrapPlugin_logic_harts_0_trap_fsm_buffer_trap_code) & 31;
+            unsigned tp = CORE(TrapPlugin_logic_harts_0_trap_fsm_buffer_trap_targetPrivilege);
+            uint32_t pc = CORE(TrapPlugin_logic_harts_0_trap_pending_pc);
+            traps++;
+            if (tp == 3) (irq ? irq_m : exc_m)[code]++; else (irq ? irq_s : exc_s)[code]++;
+            line("TRAP %s %2u -> %c from %c pc=0x%08x mip.MTIP=%d mie.MTIE=%d",
+                 irq ? "irq" : "exc", code, "US?M"[tp & 3], "US?M"[priv & 3], pc, mtip, mtie);
+            if (tp == 3 && irq) {
+                end_mirq();
+                in_mirq = true; mirq_code = code; mirq_cycle = g_cycle;
+                mirq_reads = mirq_nonzero = 0; mirq_traps++;
+            }
+            if (irq && code == 7 && mtip_wait) {
+                uint64_t l = g_cycle - mtip_since;
+                mtip_lat_max = std::max(mtip_lat_max, l); mtip_lat_sum += l; mtip_lat_n++;
+                mtip_wait = false;
+            }
+        }
+        if (st == 9 && prev_trap != 9) {
+            unsigned tp = CORE(TrapPlugin_logic_harts_0_trap_pending_xret_targetPrivilege) & 3;
+            xret_to[tp]++;
+            line("XRET from %c -> %c", "US?M"[priv & 3], "US?M"[tp]);
+            end_mirq();
+        }
+        prev_trap = st;
+        unsigned cs = CORE(CsrAccessPlugin_logic_fsm_stateReg);
+        if (cs == 1 && prev_csr != 1 && CORE(REG_CSR_4016) && CORE(CsrAccessPlugin_logic_fsm_interface_read)) {
+            uint32_t v = CORE(CsrAccessPlugin_logic_fsm_readLogic_csrValue);
+            unsigned iid = (v >> 16) & 31;
+            mtopi_reads++;
+            if (!v) mtopi_zero++; else mtopi_val[iid]++;
+            line("MTOPI read 0x%08x (iid %u) mip.MTIP=%d mie.MTIE=%d", v, iid, mtip, mtie);
+            if (in_mirq) {
+                if (mirq_reads == 0) {
+                    if (!v) mirq_first_zero++;
+                    else if (iid != mirq_code) mirq_mismatch++;
+                }
+                mirq_reads++;
+                if (v) mirq_nonzero++;
+            }
+        }
+        prev_csr = cs;
+        // MTIP: rising edges and time until the M-mode timer trap while it is
+        // pending, enabled and globally enabled for M (priv < M or MIE = 1)
+        if (mtip && !prev_mtip) mtip_rise++;
+        bool armed = mtip && mtie && (priv < 3 || mie);
+        if (armed && !mtip_wait) { mtip_wait = true; mtip_since = g_cycle; mtip_rise_enabled++; }
+        if (!armed && mtip_wait && st != 7) {
+            // disarmed without a trap (e.g. software cleared MTIE in M-mode)
+            mtip_stuck_max = std::max(mtip_stuck_max, g_cycle - mtip_since);
+            mtip_wait = false;
+        }
+        if (mtip_wait) mtip_stuck_max = std::max(mtip_stuck_max, g_cycle - mtip_since);
+        prev_mtip = mtip;
+    }
+    void summary() {
+        end_mirq();
+        TBLOG("probe: traps=%llu xret->M=%llu xret->S=%llu xret->U=%llu",
+              (unsigned long long)traps, (unsigned long long)xret_to[3], (unsigned long long)xret_to[1],
+              (unsigned long long)xret_to[0]);
+        for (int c = 0; c < 32; c++) {
+            if (irq_m[c]) TBLOG("probe: M-mode interrupt code %d: %llu", c, (unsigned long long)irq_m[c]);
+            if (irq_s[c]) TBLOG("probe: S-mode interrupt code %d: %llu", c, (unsigned long long)irq_s[c]);
+            if (exc_m[c]) TBLOG("probe: M-mode exception code %d: %llu", c, (unsigned long long)exc_m[c]);
+            if (exc_s[c]) TBLOG("probe: S-mode exception code %d: %llu", c, (unsigned long long)exc_s[c]);
+        }
+        TBLOG("probe: MTOPI reads=%llu zero=%llu iid7=%llu iid3=%llu iid11=%llu other=%llu",
+              (unsigned long long)mtopi_reads, (unsigned long long)mtopi_zero, (unsigned long long)mtopi_val[7],
+              (unsigned long long)mtopi_val[3], (unsigned long long)mtopi_val[11],
+              (unsigned long long)(mtopi_reads - mtopi_zero - mtopi_val[7] - mtopi_val[3] - mtopi_val[11]));
+        TBLOG("probe: M-mode interrupt traps=%llu without MTOPI read=%llu first MTOPI=0 (spurious)=%llu "
+              "first IID != mcause=%llu max non-zero MTOPI per trap=%llu traps with >1 non-zero MTOPI=%llu",
+              (unsigned long long)mirq_traps, (unsigned long long)mirq_no_read, (unsigned long long)mirq_first_zero,
+              (unsigned long long)mirq_mismatch, (unsigned long long)mirq_max_nonzero, (unsigned long long)mirq_loops);
+        TBLOG("probe: MTIP rising edges=%llu armed (MTIP&MTIE&enabled)=%llu, trap latency max=%llu avg=%.1f cycles (n=%llu), "
+              "longest armed without trap=%llu cycles",
+              (unsigned long long)mtip_rise, (unsigned long long)mtip_rise_enabled, (unsigned long long)mtip_lat_max,
+              mtip_lat_n ? (double)mtip_lat_sum / mtip_lat_n : 0.0, (unsigned long long)mtip_lat_n,
+              (unsigned long long)mtip_stuck_max);
+        if (log) fclose(log);
+    }
+};
+#undef CORE
+#endif
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -961,17 +1139,22 @@ int main(int argc, char **argv)
 
     if (parg_str("rx", s)) {
         g_rx.data = read_file(s);
+        const std::string rx_name = s;
         g_rx.proto = parg_flag("rx_proto");
         // like tools/uart_load.py: send the header only after the complete
         // prompt line (the ROM is idle and silent from then on)
         if (!parg_str("rx_after", g_rx.after) && g_rx.proto) g_rx.after = "Waiting for image on UART (h = help)\r\n";
-        g_rx.cycles = parg_u64("rx_cycles", 800);
+        { std::string t; g_rx.auto_rate = !parg_str("rx_cycles", t); }
+        g_rx.cycles = parg_u64("rx_cycles", 1);
         g_rx.send_rest = parg_flag("rx_send_rest");
         if (parg_str("rx_oe_at", s)) { size_t c = s.find(':'); g_rx.oe_frame = atoi(s.substr(0, c).c_str()); g_rx.oe_byte = strtoul(s.substr(c + 1).c_str(), nullptr, 0); }
-        TBLOG("RX %s (%zu bytes, %s, %llu cycles/byte)", s.c_str(), g_rx.data.size(),
-              g_rx.proto ? "host protocol" : "raw stream", (unsigned long long)g_rx.cycles);
+        if (g_rx.auto_rate) TBLOG("RX %s (%zu bytes, %s, cycles/byte from the UART line settings)",
+                                  rx_name.c_str(), g_rx.data.size(), g_rx.proto ? "host protocol" : "raw stream");
+        else TBLOG("RX %s (%zu bytes, %s, %llu cycles/byte)", rx_name.c_str(), g_rx.data.size(),
+                   g_rx.proto ? "host protocol" : "raw stream", (unsigned long long)g_rx.cycles);
     }
-    g_uart.tx_cycles = g_u16.tx_cycles = parg_u64("tx_cycles", 800);
+    g_uart.tx_cycles = parg_u64("tx_cycles", 1760);
+    g_u16.tx_cycles = parg_u64("tx_cycles", 0);
     g_use16550 = parg_flag("uart16550");
     g_rom_text_end = (uint32_t)parg_u64("rom_text_end", 0);
     TBLOG("UART at 0x%08x: %s", UART_BASE, g_use16550 ? "AXI UART16550 (regs at +0x1000, stride 4, level irq)"
@@ -1004,7 +1187,21 @@ int main(int argc, char **argv)
         chk_on = true;
     }
 
+    for (auto &dl : parg_all("ddr_load")) {
+        size_t c = dl.find(':');
+        if (c == std::string::npos) { TBLOG("+ddr_load=<addr>:<file> expected"); return 1; }
+        uint32_t a = strtoul(dl.substr(0, c).c_str(), nullptr, 0);
+        std::vector<uint8_t> img = read_file(dl.substr(c + 1));
+        if (!in_ddr(a) || img.size() > DDR_SIZE - (a - DDR_BASE)) { TBLOG("ddr_load: image outside the DDR"); return 1; }
+        for (size_t k = 0; k < img.size(); k++) g_ddr.wr8(a - DDR_BASE + (uint32_t)k, img[k]);
+        TBLOG("ddr_load: %s (%zu bytes) -> 0x%08x (DDR model, before reset)", dl.substr(c + 1).c_str(), img.size(), a);
+    }
+
     auto top = std::make_unique<Vvexii_axi>();
+#ifdef VEXII_PROBE
+    Probe probe;
+    probe.init();
+#endif
     std::unique_ptr<VerilatedFstC> tfp;
     uint64_t trace_start = parg_u64("trace_start", 0);
     if (parg_str("trace", s)) {
@@ -1054,6 +1251,9 @@ int main(int argc, char **argv)
         if (g_use16550) g_u16.tick(); else g_uart.tick();
         g_qspi.tick();
         g_rx.tick();
+#ifdef VEXII_PROBE
+        if (top->aresetn) probe.tick(top.get());
+#endif
         top->aclk = 0;
 
         if (!tx_end_done && first_ifetch) {
@@ -1110,6 +1310,12 @@ int main(int argc, char **argv)
         TBLOG("UART16550: rx_pops=%llu rx_overruns=%llu irq_rises=%llu IER=0x%02x LCR=0x%02x FCR=0x%02x",
               (unsigned long long)g_u16.pops, (unsigned long long)g_u16.rx_overruns,
               (unsigned long long)g_u16.irq_rises, g_u16.ier, g_u16.lcr, g_u16.fcr);
+    if (g_use16550 && g_u16.tx_chars)
+        TBLOG("UART16550 line: TX %llu chars at %llu..%llu cycles/char", (unsigned long long)g_u16.tx_chars,
+              (unsigned long long)g_u16.tx_min, (unsigned long long)g_u16.tx_max);
+    if (g_rx.pos && g_rx.rate_max)
+        TBLOG("UART host RX: %zu bytes sent at %llu..%llu cycles/byte", g_rx.pos,
+              (unsigned long long)g_rx.rate_min, (unsigned long long)g_rx.rate_max);
     if (g_u16.stat_pops > 1)
         TBLOG("UART payload RX: %llu bytes, %.1f cycles/byte avg, max gap %llu cycles, max RX FIFO fill %llu",
               (unsigned long long)g_u16.stat_pops,
@@ -1123,6 +1329,9 @@ int main(int argc, char **argv)
               g_win_ar_prot_i / n, g_win_aw / n, g_rom_text_end);
     }
     TBLOG("GPIO: led[3:1]=0x%x", g_gpio.data2);
+#ifdef VEXII_PROBE
+    probe.summary();
+#endif
     TBLOG("AXI protocol violations by the masters: %llu", (unsigned long long)g_axi_viol);
     if (fail) {
         TBLOG("state: pBus r=%zu aw=%zu w=%zu b=%zu | mBus rq=%zu awq=%zu wq=%zu bq=%zu",

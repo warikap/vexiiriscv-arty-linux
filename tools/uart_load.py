@@ -19,7 +19,7 @@ Protocol (see hw/bootrom/main.c), all words little-endian:
   Any other reply byte is a protocol error. After an error the ROM ignores
   RX until the line is silent for 50 ms and prints the prompt again.
 
-Defaults: port $ARTY_UART or /dev/ttyUSB1, baud $ARTY_BAUD or 1000000.
+Defaults: port $ARTY_UART or /dev/ttyUSB1, baud $ARTY_BAUD or 500000.
 
 Input: an ELF (PT_LOAD segments are merged into one contiguous image
 starting at the lowest physical address, entry taken from the ELF) or a
@@ -42,7 +42,7 @@ import time
 import zlib
 
 DEFAULT_PORT = "/dev/ttyUSB1"   # Arty UART (FT2232 interface 1); set $ARTY_UART for a by-id path
-DEFAULT_BAUD = 1000000      # must match UART_BAUD of the boot ROM (AXI UART16550, divisor 5)
+DEFAULT_BAUD = 500000       # must match UART_BAUD of the boot ROM (AXI UART16550, divisor 10)
 
 MAGIC = 0x4C565242          # b"BRVL"
 SYNC_CMD = b"?"             # ROM reprints its prompt
@@ -56,7 +56,7 @@ DDR_END = 0x90000000        # exclusive
 
 # Seconds to wait for ROM replies
 TMO_HDR = 2.0
-TMO_BLOCK = 10.0            # 64 KB @ 1 Mbaud = 0.65 s
+TMO_BLOCK = 10.0            # 64 KB @ 500 kbaud = 1.3 s
 TMO_FINAL = 5.0
 TMO_SYNC = 10.0             # default for --wait-timeout (covers the DDR test)
 QUIET = 0.1                 # silence after the prompt before the header

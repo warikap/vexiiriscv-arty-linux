@@ -1,15 +1,14 @@
-# vexiiriscv-arty-linux: stage 2-3 snapshot
+# vexiiriscv-arty-linux: stage 4-5 snapshot
 
 Linux-capable VexiiRiscv SoC on the Digilent Arty A7-35, built in stages.
-This commit is the state after **stage 2-3: Boot ROM, SoC simulation and
-block design with UART16550**.
+This commit is the state after **stage 4-5: OpenSBI, Yocto layer for Linux
+6.6 and a single 500 kbaud console**.
 
-BRAM boot ROM with UART image loader, DDR test and a QSPI flash boot path
-with UART fallback; host tools uart_load.py and mk-flash-img.sh; Vivado
-block design (MIG DDR3, AXI UART16550, AXI GPIO, interconnect), top level
-with the boot ROM memory and its content check of the routed design; SoC
-simulation with AXI slave models, a QSPI flash model and UART, PLIC and
-timer tests.
+Upstream OpenSBI 1.4 (generic platform, fw_payload with built-in DTB) with
+an S-mode test payload, the device tree, the Yocto scarthgap layer
+meta-arty-vexii and kas configuration for Linux 6.6 with a bundled BusyBox
+initramfs; OpenSBI and interrupt priority tests in the simulation; one
+console speed of 500000 bd from the boot ROM to the Linux login.
 
 The complete documentation (README.md with build, flash and boot
 instructions, RESULTS.md) is in the latest commit of this repository.

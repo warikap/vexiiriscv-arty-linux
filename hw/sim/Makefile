@@ -36,11 +36,24 @@
 #                    before AW (AWREADY after the first W beat / after WLAST),
 #                    out-of-order read data, pBus AW after W
 #   rom-load         ROM receive loop cost at pBus latency 2/8/16 (flow
-#                    controlled) and a 256 KB frame at 800 cycles/char + jitter
+#                    controlled) and a 256 KB frame at the line rate
+#                    (divisor 10: 1600 cycles/char) + jitter
 #   timer            CLINT mtimecmp future/past, MTIP, M-mode trap, wfi, STIP
 #   plic             UART16550 RX/THRE level irq -> PLIC -> MEIP/SEIP, priority,
 #                    threshold, enable, claim/complete
 #   plic-lite        E2.3 part 1: UART-Lite pulse irq, lost pulse reproduction
+#   mtopi            Smaia mtopi CSR: IID/priority, delegation, handler loop
+#
+# E4-VS (OpenSBI 1.4 + S-mode test payload, not part of TESTS):
+#   opensbi-sim    simulation variant of sw/opensbi built in a private copy
+#                  (build/opensbi/src, sw/opensbi is only read):
+#                  FW_PAYLOAD_OFFSET=0x100000 PAYLOAD_TIMER_US=200
+#   model-soc-probe  wrapper model + core probe (tb/probe.vlt, -DVEXII_PROBE)
+#   test-opensbi   fw_payload.bin preloaded into the DDR model, stub ROM
+#                  (tests/opensbi/stub.S) jumps to 0x80000000; checks the
+#                  OpenSBI banner, PAYLOAD RESULT: PASS, timer windows,
+#                  Smaia/MTOPI path (tests/run.sh opensbi). Extra variants:
+#                  OSBI_VARIANTS="base jitter ooo jitter-ooo" (default: all)
 #
 # Parameters:
 #   TESTS="..."    subset of the tests
@@ -48,8 +61,11 @@
 #   TRACE=1        FST waveform per run in build/logs/<run>.fst
 #   UART_KIND=16550|lite  UART model (default 16550; lite = AXI UART-Lite for
 #                  the part 1 ROM src-7e6a0cfd, ROM_IMG=build/rom-7e6a0cfd/bootrom.mem)
-#   UART_CYCLES=n  cycles per UART byte (default 800 = 16550 divisor 5 =
-#                  1 Mbd at 81.25 MHz; lite: 1760 = 460800 bd)
+#   UART_CYCLES=n  fixed cycles per UART byte (default 16550: none, the model
+#                  takes the character time 16 x divisor x 10 from the divisor
+#                  the software programs; ROM divisor 10 = 1600 cycles =
+#                  507812 bd at 81.25 MHz; lite: 1760 = 460800 bd)
+#   UART_DIV=n     16550 divisor expected from the ROM / OpenSBI (default 10)
 #   ROM_IMG=<file> ROM image for the rom-* tests (default: tracked bootrom.mem)
 #   BUS_LOG=n, SIM_ARGS=...  (E1.1 model)
 #
@@ -158,14 +174,15 @@ SOC_TB      := tb/tb_soc.cpp tb/qspi_model.h
 JITTER      ?= 0
 UART_CYCLES ?=
 UART_KIND   ?= 16550
+UART_DIV    ?= 10
 ROM_IMG     ?= $(ROM_SRC)/bootrom.mem
-TESTS       ?= rom-banner rom-hello rom-neg rom-qspi-fallback rom-load axi-w-before-aw timer plic plic-lite
+TESTS       ?= rom-banner rom-hello rom-neg rom-qspi-fallback rom-load axi-w-before-aw timer plic plic-lite mtopi
 
 SOC_VFLAGS := --cc --exe --build -j 0 -O3 --x-assign fast --x-initial fast \
               --trace-fst --top-module vexii_axi -Wno-fatal -Wno-lint -Wno-style \
               -CFLAGS "-O2 -std=c++17" -Mdir $(SOC_DIR) -o Vvexii_axi
 
-.PHONY: model-soc rom hello soc-progs test
+.PHONY: opensbi-stub model-soc model-soc-probe rom hello soc-progs test opensbi-sim test-opensbi
 
 model-soc: $(SOC_MODEL)
 
@@ -175,6 +192,49 @@ $(SOC_MODEL): $(SOC_TB) $(NETLIST) $(RAMS) $(WRAPPER)
 		|| { tail -40 $(SOC_DIR).build.log; exit 1; }
 	@echo "model: $@"
 
+# E4-VS: same model plus read access to a few core signals (trap / MTOPI probe)
+PROBE_DIR   := $(BUILD)/model_soc_probe
+PROBE_MODEL := $(PROBE_DIR)/Vvexii_axi
+
+model-soc-probe: $(PROBE_MODEL)
+
+$(PROBE_MODEL): $(SOC_TB) tb/probe.vlt $(NETLIST) $(RAMS) $(WRAPPER)
+	@mkdir -p $(PROBE_DIR)
+	$(VERILATOR) $(subst $(SOC_DIR),$(PROBE_DIR),$(SOC_VFLAGS)) -CFLAGS -DVEXII_PROBE $(abspath tb/probe.vlt) \
+		$(RAMS) $(NETLIST) $(WRAPPER) $(abspath tb/tb_soc.cpp) > $(PROBE_DIR).build.log 2>&1 \
+		|| { tail -40 $(PROBE_DIR).build.log; exit 1; }
+	@echo "model: $@"
+
+# E4-VS: OpenSBI simulation variant, built from a private copy of sw/opensbi
+# (the copy's 'patch' step resets its own upstream clone; sw/opensbi/build and
+# sw/opensbi/upstream are never written)
+OSBI_SW       := $(TOP_DIR)/sw/opensbi
+OSBI_COPY     := $(BUILD)/opensbi/src
+OSBI_SIM_OUT  := $(BUILD)/opensbi/out
+OSBI_SIM_ARGS := FW_PAYLOAD_OFFSET=0x100000 PAYLOAD_TIMER_US=200 \
+                 DTS=$(TOP_DIR)/sw/dts/arty-vexii.dts BUILD=$(OSBI_SIM_OUT)
+
+opensbi-sim: FORCE
+	@mkdir -p $(OSBI_COPY)
+	rsync -a --delete --exclude=/build $(OSBI_SW)/ $(OSBI_COPY)/
+	$(MAKE) -C $(OSBI_COPY) $(OSBI_SIM_ARGS) opensbi check-isa map > $(BUILD)/opensbi/build.log 2>&1 \
+		|| { tail -40 $(BUILD)/opensbi/build.log; exit 1; }
+	@sed -n '/== fw_payload.elf symbols/,$$p' $(BUILD)/opensbi/build.log
+
+opensbi-stub: $(BUILD)/prog/opensbi_stub.bin
+
+$(BUILD)/prog/opensbi_stub.bin: tests/opensbi/stub.S tests/soc.ld
+	@mkdir -p $(BUILD)/prog
+	$(CROSS)gcc $(SOC_PFLAGS) $< -o $(BUILD)/prog/opensbi_stub.elf
+	$(CROSS)objcopy -O binary $(BUILD)/prog/opensbi_stub.elf $@
+	$(CROSS)objdump -d -M no-aliases $(BUILD)/prog/opensbi_stub.elf > $(BUILD)/prog/opensbi_stub.lst
+
+OSBI_VARIANTS ?= base jitter ooo jitter-ooo
+
+test-opensbi: FORCE
+	BUILD="$(BUILD)" MAKE="$(MAKE)" OSBI_VARIANTS="$(OSBI_VARIANTS)" TRACE=$(TRACE) UART_CYCLES=$(UART_CYCLES) \
+	UART_DIV=$(UART_DIV) tests/run.sh opensbi
+
 # Boot ROM rebuilt from the sources into build/rom (hw/bootrom is not touched)
 rom: FORCE
 	$(MAKE) -s -C $(ROM_SRC) BUILD=$(BUILD)/rom \
@@ -183,7 +243,7 @@ rom: FORCE
 hello: FORCE
 	$(MAKE) -s -C $(ROM_SRC)/examples/hello BUILD=$(BUILD)/hello $(BUILD)/hello/hello.elf $(BUILD)/hello/hello.bin
 
-SOC_PROGS  := timer plic plic_lite
+SOC_PROGS  := timer plic plic_lite mtopi
 SOC_PFLAGS := -march=rv32ima_zicsr_zifencei -mabi=ilp32 -nostdlib -nostartfiles -static \
               -T tests/soc.ld -Wl,--no-warn-rwx-segments
 
@@ -202,7 +262,7 @@ test: $(addprefix test-,$(TESTS)) test-e11
 
 $(addprefix test-,$(TESTS)): test-%: FORCE
 	BUILD="$(BUILD)" MAKE="$(MAKE)" JITTER=$(JITTER) TRACE=$(TRACE) UART_CYCLES=$(UART_CYCLES) UART_KIND=$(UART_KIND) \
-	ROM_IMG="$(ROM_IMG)" tests/run.sh $*
+	UART_DIV=$(UART_DIV) ROM_IMG="$(ROM_IMG)" tests/run.sh $*
 
 clean:
 	rm -rf $(BUILD)

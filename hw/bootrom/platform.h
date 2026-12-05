@@ -52,11 +52,11 @@
 #define UART_REGS           (UART_BASE + UART_REG_OFFSET)
 
 #ifndef UART_BAUD
-#define UART_BAUD           1000000u
+#define UART_BAUD           500000u
 #endif
 
-/* Divisor latch = round(CPU_HZ / (16 * UART_BAUD)); 5 for 81.25 MHz and
- * 1000000 bd, giving 1015625 bd (+1.56 %) */
+/* Divisor latch = round(CPU_HZ / (16 * UART_BAUD)); 10 for 81.25 MHz
+ * and 500000 bd, giving 507812 bd (+1.56 %) */
 #define UART_DIVISOR        ((CPU_HZ + 8u * UART_BAUD) / (16u * UART_BAUD))
 #define UART_BAUD_ACTUAL    (CPU_HZ / (16u * UART_DIVISOR))
 

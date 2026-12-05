@@ -19,15 +19,26 @@
 #                     the first W beat (mode 1) or after WLAST (mode 2), pBus
 #                     AWREADY after W; plus out-of-order read data on mBus
 #   rom-load          receive loop cost (flow controlled, pBus latency 2/8/16)
-#                     and a 256 KB frame at 800 cycles/char with jitter
+#                     and a 256 KB frame at the line rate (1600 cycles/char)
+#                     with jitter
 #   timer             CLINT test program (tests/timer/timer.S)
 #   plic              PLIC + UART16550 level irq (tests/plic/plic.S)
 #   plic-lite         part 1: PLIC + UART-Lite pulse irq, reproduces the lost
 #                     pulse during claim..complete (tests/plic_lite/plic_lite.S)
+#   mtopi             Smaia mtopi CSR: IID/priority, delegation, OpenSBI-style
+#                     handler loop (tests/mtopi/mtopi.S)              [E4-VS]
+#   opensbi           OpenSBI 1.4 fw_payload (simulation variant, make
+#                     opensbi-sim) preloaded into the DDR model, stub ROM;
+#                     banner values, PAYLOAD RESULT: PASS, FDT no-map, timer
+#                     windows, IPI, misaligned, Smaia/MTOPI probe; variants
+#                     OSBI_VARIANTS (base jitter ooo jitter-ooo)      [E4-VS]
 #
 # Environment: BUILD, MAKE, JITTER=1 (+jitter on all runs), TRACE=1 (FST per
-# run), UART_KIND (16550 | lite), UART_CYCLES (cycles per UART byte, default
-# 800 = 16550 divisor 5 = 1 Mbd at 81.25 MHz; lite: 1760), ROM_IMG (ROM image, default tracked hw/bootrom/bootrom.mem).
+# run), UART_KIND (16550 | lite), UART_CYCLES (fixed cycles per UART byte;
+# default for the 16550: none, the model derives the character time from the
+# divisor the software programs, 16 x 10 x 10 = 1600 cycles = 507812 bd at
+# 81.25 MHz for the ROM; lite: 1760), UART_DIV (16550 divisor expected from the
+# ROM, default 10), ROM_IMG (ROM image, default tracked hw/bootrom/bootrom.mem).
 # Exit code 0 = PASS.
 
 set -u
@@ -40,10 +51,18 @@ TRACE=${TRACE:-0}
 # UART_KIND=16550 (default, ROM src-73887194 and later) or lite (AXI UART-Lite,
 # ROM src-7e6a0cfd of E2.3 part 1, e.g. ROM_IMG=build/rom-7e6a0cfd/bootrom.mem)
 UART_KIND=${UART_KIND:-16550}
-if [ "$UART_KIND" = lite ]; then UART_CYCLES=${UART_CYCLES:-1760}; UART_SEL=(); else UART_CYCLES=${UART_CYCLES:-800}; UART_SEL=(+uart16550); fi
+UART_CYCLES=${UART_CYCLES:-}
+UART_DIV=${UART_DIV:-10}
+if [ "$UART_KIND" = lite ]; then UART_CYCLES=${UART_CYCLES:-1760}; UART_SEL=(); else UART_SEL=(+uart16550); fi
+# UART_CHAR: character time in cycles the checks compare against
+if [ -n "$UART_CYCLES" ]; then
+    UART_CHAR=$UART_CYCLES; UART_TX=(+tx_cycles="$UART_CYCLES"); UART_RX=(+rx_cycles="$UART_CYCLES")
+else
+    UART_CHAR=$((16 * UART_DIV * 10)); UART_TX=(); UART_RX=()   # rate from the programmed divisor (8N1)
+fi
 ROM=${ROM_IMG:-$TOP/hw/bootrom/bootrom.mem}
 CPU_HZ=81250000
-UART=("${UART_SEL[@]}" +rx_cycles="$UART_CYCLES" +tx_cycles="$UART_CYCLES")
+UART=("${UART_SEL[@]}" "${UART_RX[@]}" "${UART_TX[@]}")
 LOGS=$BUILD/logs
 FRAMES=$BUILD/frames
 MODEL=$BUILD/model_soc/Vvexii_axi
@@ -76,6 +95,23 @@ no_overrun() {   # $1 = log: overrun counter of the selected UART model is 0
     else grep -aqE "UART: tx=[0-9]+ rx_pops=[0-9]+ rx_overruns=0 " "$1"; fi
 }
 
+# line_rate <log> [rx]: every TX character (and with 'rx' every host RX byte)
+# took exactly UART_CHAR cycles (16550 only)
+line_rate() {
+    [ "$UART_KIND" = 16550 ] || return 0
+    local t r
+    t=$(sed -nE 's/.*UART16550 line: TX ([0-9]+) chars at ([0-9]+)\.\.([0-9]+) cycles\/char.*/\1 \2 \3/p' "$1")
+    set -- "$1" "${2:-}" $t
+    [ "${4:-x}" = "$UART_CHAR" ] && [ "${5:-x}" = "$UART_CHAR" ] &&
+        pass "UART TX line rate: ${3} chars, each $UART_CHAR cycles" || fail "UART TX line rate: '${t}' (expected $UART_CHAR)"
+    if [ "$2" = rx ]; then
+        r=$(sed -nE 's/.*UART host RX: ([0-9]+) bytes sent at ([0-9]+)\.\.([0-9]+) cycles\/byte.*/\1 \2 \3/p' "$1")
+        set -- $r
+        [ "${2:-x}" = "$UART_CHAR" ] && [ "${3:-x}" = "$UART_CHAR" ] &&
+            pass "UART host RX line rate: $1 bytes, each $UART_CHAR cycles" || fail "UART host RX line rate: '$r' (expected $UART_CHAR)"
+    fi
+}
+
 common_checks() {   # $1 = log
     has "$1" "AXI protocol violations by the masters: 0" && pass "no AXI protocol violations (VALID/payload hold, W count, AxSIZE/BURST, 4 KB, ID, constants)" ||
         { fail "AXI protocol violations"; grep -a "VIOLATION" "$1" | head -5; }
@@ -93,7 +129,7 @@ ROM_EXP=(+expect="VexiiRiscv Arty A7-35 boot ROM src-" +expect="misa=0x40141101 
          +expect="DDR test" +expect="PASS" +expect="Waiting for image")
 HELLO_EXP=(+expect="Waiting for image" +expect="K" +expect="OK" +expect="Jumping to 0x80000000"
            +expect="Hello from DDR" +expect="hart=0 a1=0x00000000 pc=0x8" +expect="blink 0")
-# memory test: 1 MB, ~30 M cycles; hello at UART_CYCLES per byte
+# memory test: 1 MB, ~30 M cycles; hello at UART_CHAR cycles per byte
 MAXC_ROM=60000000
 
 check_hello_log() {   # $1 = log
@@ -102,6 +138,7 @@ check_hello_log() {   # $1 = log
     has "$1" "check_mem: DDR model holds the image" && pass "DDR holds the payload at the first instruction fetch from DDR (fence; fence.i done)" ||
         fail "DDR content at the jump"
     no_overrun "$1" && pass "no UART RX overrun" || fail "UART RX overrun"
+    line_rate "$1" rx
     common_checks "$1"
 }
 
@@ -126,8 +163,10 @@ rom-banner)
     nw=$(sed -nE 's/.*ROM\/BRAM writes=([0-9]+).*/\1/p' "$LOG")
     [ "${nw:-0}" -gt 0 ] && pass "pBus writes to the ROM/BRAM at 0x0 (.bss, stack): $nw, ROM ran from them" || fail "no pBus writes at 0x0"
     if [ "$UART_KIND" = 16550 ]; then
-        has "$LOG" "UART16550: divisor 5, LCR 0x03" && pass "UART16550 init: divisor 5 (16 x 5 x 10 = 800 cycles/char), LCR 0x03 (8N1)" ||
+        has "$LOG" "UART16550: divisor $UART_DIV, LCR 0x03, $UART_CHAR cycles/char" &&
+            pass "UART16550 init: divisor $UART_DIV, LCR 0x03 (8N1) -> 16 x $UART_DIV x 10 = $UART_CHAR cycles/char ($((CPU_HZ / (16 * UART_DIV))) bd)" ||
             fail "UART16550 divisor/LCR ($(grep -a 'divisor' "$LOG"))"
+        line_rate "$LOG"
     fi
     has "$LOG" "pBus: reads=" && grep -a "pBus: reads=\|mBus: AR=\|UART16550:" "$LOG" | sed 's/^.*: \(.Bus\|UART16550\)/INFO:   \1/'
     ;;
@@ -227,10 +266,10 @@ axi-w-before-aw)
     else info "out-of-order mode not exercised: at most ${mo:-?} read burst(s) outstanding on mBus in this workload"; fi
     ;;
 rom-load)
-    # Receive loop cost and overrun margin of the ROM (16550, 800 cycles/char):
+    # Receive loop cost and overrun margin of the ROM (16550, UART_CHAR cycles/char):
     #  (a) flow controlled RX (a byte whenever the FIFO has room) on a 64 KB
     #      frame, pBus latency L = 2, 8, 16, no jitter: cycles/byte = loop cost
-    #  (b) 256 KB frame at 800 cycles/char, L = 2, 8, 16, random jitter on both
+    #  (b) 256 KB frame at the line rate, L = 2, 8, 16, random jitter on both
     #      buses: no overrun, image intact, hello runs
     mk model-soc hello rom
     # end of .text of the ROM rebuilt from the same sources (equality with the
@@ -243,12 +282,12 @@ rom-load)
     [ -f "$FRAMES/load256k.frm" ] || python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/load256k.frm" --payload "$B" \
         --pad-to 262144 --seed 5 --payload-out "$FRAMES/load256k.payload"
     for L in 2 8 16; do
-        ( run "load-flow-L$L" +rom="$ROM" "${UART_SEL[@]}" +tx_cycles="$UART_CYCLES" +rx_cycles=0 +io_lat=$L +rom_text_end="$TEXT_END" \
+        ( run "load-flow-L$L" +rom="$ROM" "${UART_SEL[@]}" "${UART_TX[@]}" +rx_cycles=0 +io_lat=$L +rom_text_end="$TEXT_END" \
               +rx="$FRAMES/load64k.frm" +rx_proto "${HELLO_EXP[@]}" +check_mem=0x80000000:"$FRAMES/load64k.payload" \
               +fail_on=TRAP +fail_on="E " +fail_on="CRC ERR" +max_cycles=200000000 +post_cycles=2000 ) &
         ( run "load-256k-L$L" +rom="$ROM" "${UART[@]}" +io_lat=$L +jitter=$((20 + L)) +rom_text_end="$TEXT_END" \
               +rx="$FRAMES/load256k.frm" +rx_proto "${HELLO_EXP[@]}" +check_mem=0x80000000:"$FRAMES/load256k.payload" \
-              +fail_on=TRAP +fail_on="E " +fail_on="CRC ERR" +max_cycles=400000000 +post_cycles=2000 ) &
+              +fail_on=TRAP +fail_on="E " +fail_on="CRC ERR" +max_cycles=$((300 * 1024 * UART_CHAR + 60000000)) +post_cycles=2000 ) &
     done
     wait
     for L in 2 8 16; do
@@ -258,13 +297,14 @@ rom-load)
             has "$LOG" "RESULT: PASS" && pass "$n: frame received, CRC OK, hello runs" || fail "$n: $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
             has "$LOG" "check_mem: DDR model holds the image" && pass "$n: DDR content" || fail "$n: DDR content"
             no_overrun "$LOG" && pass "$n: no RX overrun" || fail "$n: RX overrun"
+            [ "$n" = "load-256k-L$L" ] && line_rate "$LOG" rx
             common_checks "$LOG"
             grep -a "UART payload RX" "$LOG" | sed "s/^.*UART payload RX/INFO:   $n: payload RX/"
             grep -a "pBus per payload byte" "$LOG" | sed "s/^.*pBus per payload byte/INFO:   $n: pBus per byte/"
         done
         avg=$(sed -nE 's/.*UART payload RX: [0-9]+ bytes, ([0-9.]+) cycles\/byte avg.*/\1/p' "$LOGS/load-flow-L$L.log")
-        awk -v a="${avg:-99999}" -v b="$UART_CYCLES" 'BEGIN { exit !(a < b) }' &&
-            pass "L=$L: receive loop $avg cycles/byte < $UART_CYCLES cycles/char" || fail "L=$L: receive loop ${avg:-?} cycles/byte >= $UART_CYCLES"
+        awk -v a="${avg:-99999}" -v b="$UART_CHAR" 'BEGIN { exit !(a < b) }' &&
+            pass "L=$L: receive loop $avg cycles/byte < $UART_CHAR cycles/char" || fail "L=$L: receive loop ${avg:-?} cycles/byte >= $UART_CHAR"
     done
     ;;
 plic-lite)
@@ -290,6 +330,126 @@ plic)
     [ "$RC" = 0 ] && has "$LOG" "PLIC PASS" && pass "PLIC program on the UART16550 model (level irq): all subtests PA..PH PASS" || fail "PLIC program"
     grep -a "^P[A-H]\|^priority\|^UART irq" "$LOG" | tr -d '\r' | sed 's/^/INFO:   /'
     common_checks "$LOG"
+    ;;
+mtopi)
+    mk model-soc soc-progs
+    run mtopi +rom="$BUILD/prog/mtopi.bin" +max_cycles=2000000
+    [ "$RC" = 0 ] && has "$LOG" "MTOPI PASS" && pass "mtopi program: all subtests MA..MG PASS" || fail "mtopi program"
+    grep -a "^M[A-G] " "$LOG" | tr -d '\r' | sed 's/^/INFO:   /'
+    common_checks "$LOG"
+    ;;
+opensbi)
+    mk model-soc-probe opensbi-stub soc-progs
+    $MAKE --no-print-directory -s -C "$SIM_DIR" opensbi-sim >"$LOGS/opensbi-build.txt" 2>&1 || { echo "FAIL: make opensbi-sim"; tail -20 "$LOGS/opensbi-build.txt"; exit 1; }
+    OSBI=$BUILD/opensbi/out
+    FW_ELF=$OSBI/fw_payload.elf
+    PROBE=$BUILD/model_soc_probe/Vvexii_axi
+    fw_end=$(${CROSS:-riscv64-unknown-elf-}nm "$FW_ELF" | awk '$3 == "_fw_end" { print $1 }')
+    pl=$(${CROSS:-riscv64-unknown-elf-}nm "$FW_ELF" | awk '$3 == "payload_bin" { print $1 }')
+    info "fw_payload.bin $(stat -c %s "$OSBI/fw_payload.bin") B md5 $(md5sum <"$OSBI/fw_payload.bin" | cut -c1-8), _fw_end 0x$fw_end, payload_bin 0x$pl"
+    grep -a "Timer test:" "$LOGS/opensbi-build.txt" | sed 's/^/INFO:   /'
+    # the sw/opensbi copy must be the tracked sources (no local edits in the copy)
+    diff -rq --exclude=build --exclude=upstream "$TOP/sw/opensbi" "$BUILD/opensbi/src" >/dev/null && pass "OpenSBI variant built from an exact copy of sw/opensbi" || fail "copy of sw/opensbi differs"
+    [ "$pl" = 80100000 ] && pass "payload_bin at 0x80100000 (FW_PAYLOAD_OFFSET=0x100000)" || fail "payload_bin at 0x$pl"
+
+    for v in ${OSBI_VARIANTS:-base jitter ooo jitter-ooo}; do
+        case $v in
+        base)       vargs=() ;;
+        jitter)     vargs=(+jitter=11) ;;
+        ooo)        vargs=(+m_r_ooo +mem_lat=30) ;;
+        jitter-ooo) vargs=(+jitter=23 +m_r_ooo +mem_lat=30) ;;
+        *) echo "unknown variant $v"; exit 2 ;;
+        esac
+        [ "$TRACE" = 1 ] && vargs+=(+trace="$LOGS/opensbi-$v.fst")
+        name=opensbi-$v
+        LOG=$LOGS/$name.log; TX=$LOGS/$name.tx
+        t0=$SECONDS
+        "$PROBE" +rom="$BUILD/prog/opensbi_stub.bin" +uart16550 "${UART_RX[@]}" "${UART_TX[@]}" \
+            +ddr_load=0x80000000:"$OSBI/fw_payload.bin" \
+            +expect="OpenSBI v1.4" +expect="PAYLOAD RESULT: " +expect="SRST" +expect=$'\n' +post_cycles=1000 \
+            +fail_on="unhandled local interrupt" +fail_on="UNEXPECTED S-MODE TRAP" \
+            +max_cycles=40000000 +trap_log="$LOGS/$name.trap" +txlog="$TX" "${vargs[@]}" >"$LOG" 2>&1
+        RC=$?
+        info "$name: rc=$RC, $(grep -ao 'cycles=[0-9]* wall=[0-9.]* s ([0-9]* kHz)' "$LOG" | tail -1), $((SECONDS - t0)) s, log $LOG"
+        T=$(tr -d '\r' <"$TX")
+        line() { echo "$T" | grep -a -m1 "^$1" ; }
+        val() { line "$1" | sed 's/^[^:]*: *//'; }
+        [ "$RC" = 0 ] && pass "[$v] run rc=0 (expects seen, no fail_on text, no AXI violation)" || fail "[$v] run rc=$RC ($(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' '))"
+        # the stub ROM leaves the UART alone: the divisor comes from OpenSBI
+        # (uart8250 with clock-frequency / current-speed of the DTB)
+        dl=$(grep -a "UART16550: divisor" "$LOG")
+        [ "$(echo "$dl" | grep -c .)" = 1 ] && echo "$dl" | grep -qF "UART16550: divisor $UART_DIV, LCR 0x03, $UART_CHAR cycles/char" &&
+            pass "[$v] OpenSBI programs the UART16550: divisor $UART_DIV, LCR 0x03 -> $UART_CHAR cycles/char" ||
+            fail "[$v] UART16550 programming by OpenSBI: '$(echo $dl)'"
+        line_rate "$LOG"
+        line "OpenSBI v1.4" >/dev/null && pass "[$v] banner '$(line "OpenSBI v")'" || fail "[$v] no OpenSBI v1.4 banner"
+        chk() {   # chk <label> <expected value>
+            local got; got=$(val "$1")
+            [ "$got" = "$2" ] && pass "[$v] $1: $got" || fail "[$v] $1: '$got' (expected '$2')"
+        }
+        chk "Platform Name" "Arty A7-35 VexiiRiscv"
+        chk "Platform HART Count" "1"
+        chk "Platform IPI Device" "aclint-mswi"
+        chk "Platform Timer Device" "aclint-mtimer @ 81250000Hz"
+        chk "Platform Console Device" "uart8250"
+        chk "Domain0 Next Address" "0x80100000"
+        chk "Domain0 Next Arg1" "0x82200000"
+        chk "Domain0 Next Mode" "S-mode"
+        # OpenSBI 1.4 misa_string() prints only "iemafdqclbjtpvnhkorwxyzg":
+        # S and U never appear (misa = 0x40141101 has them, see rom-banner)
+        chk "Boot HART Base ISA" "rv32ima"
+        chk "Boot HART PMP Count" "0"
+        echo "$T" | grep -a "ISA Extensions" | grep -q "smaia" && pass "[$v] Smaia detected: '$(val "Boot HART ISA Extensions")'" || fail "[$v] Smaia not detected"
+        for k in "Boot HART Priv Version" "Boot HART ISA Extensions" "Boot HART MIDELEG" "Boot HART MEDELEG" "Platform Features" "Firmware Size" "Firmware RW Size" "Firmware Heap Offset" "Firmware Heap Size"; do
+            info "[$v]   $k: $(val "$k")"
+        done
+        echo "$T" | grep -a "^Domain0 Region" | sed "s/^/INFO: [$v]   /"
+        echo "$T" | grep -aq "unhandled local interrupt" && fail "[$v] unhandled local interrupt" || pass "[$v] no 'unhandled local interrupt'"
+        echo "$T" | grep -aq "UNEXPECTED S-MODE TRAP" && fail "[$v] UNEXPECTED S-MODE TRAP" || pass "[$v] no UNEXPECTED S-MODE TRAP"
+        echo "$T" | grep -aq "\[FAIL\]" && { fail "[$v] payload check failed"; echo "$T" | grep -a "\[FAIL\]"; } || true
+        echo "$T" | grep -aq "^PAYLOAD RESULT: PASS" && pass "[$v] PAYLOAD RESULT: PASS" || fail "[$v] PAYLOAD RESULT: $(echo "$T" | grep -a 'PAYLOAD RESULT')"
+        # FDT: OpenSBI no-map region at 0x80000000, contiguous coverage beyond _fw_end
+        r0=$(echo "$T" | grep -a "mmode_resv[0-9]*@80000000: 0x80000000\.\..* no-map")
+        [ -n "$r0" ] && pass "[$v] FDT reserved-memory '$(echo $r0)'" || fail "[$v] no mmode_resv*@80000000 no-map"
+        echo "$T" | grep -a "    mmode_resv" | sed "s/^ */INFO: [$v]   /"
+        cov=$(echo "$T" | grep -a "no-map coverage from 0x80000000" | sed 's/.*up to 0x\([0-9a-f]*\).*/\1/')
+        [ -n "$cov" ] && [ $((16#$cov)) -ge $((16#$fw_end)) ] && pass "[$v] no-map coverage up to 0x$cov >= _fw_end 0x$fw_end" || fail "[$v] no-map coverage '0x$cov' vs _fw_end 0x$fw_end"
+        # firmware heap (offset + size) inside the coverage too
+        ho=$(val "Firmware Heap Offset"); hs=$(val "Firmware Heap Size" | sed 's/ KB.*//')
+        hend=$(( 0x80000000 + ${ho:-0} + ${hs:-0} * 1024 ))
+        [ -n "$cov" ] && [ $((16#$cov)) -ge $hend ] && pass "[$v] firmware heap end $(printf 0x%x $hend) inside the no-map coverage" || fail "[$v] heap end $(printf 0x%x $hend) outside the no-map coverage"
+        # misaligned + IPI
+        echo "$T" | grep -aq "\[PASS\] misaligned loads" && echo "$T" | grep -aq "\[PASS\] misaligned store" && pass "[$v] misaligned load/store emulated: $(echo "$T" | grep -a 'lw @+1' | sed 's/^ *//')" || fail "[$v] misaligned"
+        echo "$T" | grep -aq "\[PASS\] IPI to self delivered as SSIP" && pass "[$v] IPI: '$(echo "$T" | grep -a 'send_ipi(self)' | sed 's/^ *//')'" || fail "[$v] IPI"
+        # timer windows [T, T + 10 % + 100 us], recomputed here
+        TT=$(echo "$T" | grep -a "^Timer:" | sed 's/.* rounds, \([0-9]*\) ticks.*/\1/')
+        n=0; bad=0
+        while read -r r d; do
+            n=$((n + 1))
+            if [ "$d" -ge "$TT" ] && [ "$d" -lt $((TT + TT / 10 + 8125)) ]; then info "[$v]   timer round $r: $d ticks, +$((d - TT)) (window $TT..$((TT + TT / 10 + 8125 - 1)))"
+            else bad=$((bad + 1)); info "[$v]   timer round $r: $d ticks OUTSIDE $TT..$((TT + TT / 10 + 8125 - 1))"; fi
+        done < <(echo "$T" | grep -a "^  round [0-9]" | sed 's/^  round \([0-9]*\)[^:]*: \([0-9]*\) ticks.*/\1 \2/')
+        [ "$n" -ge 4 ] && [ "$bad" = 0 ] && pass "[$v] timer: $n rounds of $TT ticks, all inside [T, T+10%+100us]" || fail "[$v] timer: $n rounds, $bad outside the window"
+        # Smaia / MTOPI path (core probe)
+        grep -a "probe:" "$LOG" | sed "s/^\[TB\] *[0-9]*: /INFO: [$v]   /"
+        m7=$(grep -ao "M-mode interrupt code 7: [0-9]*" "$LOG" | awk '{print $NF}')
+        others=$(grep -a "M-mode interrupt code" "$LOG" | grep -vc "code 7:")
+        read -r reads zero i7 i3 i11 oth < <(grep -a "probe: MTOPI reads=" "$LOG" | sed 's/.*reads=\([0-9]*\) zero=\([0-9]*\) iid7=\([0-9]*\) iid3=\([0-9]*\) iid11=\([0-9]*\) other=\([0-9]*\).*/\1 \2 \3 \4 \5 \6/')
+        read -r mt noread fz mism maxnz loops < <(grep -a "probe: M-mode interrupt traps=" "$LOG" | sed 's/.*traps=\([0-9]*\) without MTOPI read=\([0-9]*\) first MTOPI=0 (spurious)=\([0-9]*\) first IID != mcause=\([0-9]*\) max non-zero MTOPI per trap=\([0-9]*\) traps with >1 non-zero MTOPI=\([0-9]*\).*/\1 \2 \3 \4 \5 \6/')
+        stuck=$(grep -ao "longest armed without trap=[0-9]*" "$LOG" | sed 's/.*=//')
+        [ "${m7:-0}" -ge "$n" ] && [ "${i7:-0}" = "${m7:-x}" ] && [ "$others" = 0 ] && pass "[$v] MTIP via MTOPI: $m7 M-mode timer traps, $i7 MTOPI reads with IID 7, no other M-mode interrupt" || fail "[$v] MTOPI: M timer traps ${m7:-0}, IID7 reads ${i7:-0}, other M irqs $others"
+        [ "${noread:-1}" = 0 ] && [ "${fz:-1}" = 0 ] && [ "${mism:-1}" = 0 ] && [ "${loops:-1}" = 0 ] && [ "${oth:-1}" = 0 ] && pass "[$v] MTOPI loop: every M interrupt trap read MTOPI, first IID = mcause, exactly one non-zero MTOPI per trap (no spurious, no re-loop)" || fail "[$v] MTOPI loop: no-read=$noread spurious=$fz mismatch=$mism loops=$loops other=$oth"
+        [ "${stuck:-999999}" -lt 100 ] && pass "[$v] MTIP pending+enabled -> M trap within ${stuck} cycles (no lost timer interrupt)" || fail "[$v] MTIP armed for ${stuck} cycles without a trap"
+        # bus statistics
+        grep -a "mBus: AR=" "$LOG" | sed "s/^\[TB\] *[0-9]*: /INFO: [$v]   /"
+        if [[ $v == *ooo* ]]; then
+            ooo=$(grep -ao "out-of-order R bursts=[0-9]*" "$LOG" | sed 's/.*=//')
+            [ "${ooo:-0}" -gt 0 ] && pass "[$v] out-of-order read responses exercised: $ooo bursts" || info "[$v] out-of-order read responses not exercised (no two IDs in flight)"
+        fi
+        grep -aqE "mBus: AR=.* DECERR=0 IDs" "$LOG" && grep -aqE "pBus: reads=.* DECERR=0$" "$LOG" && pass "[$v] no DECERR on mBus/pBus" || fail "[$v] DECERR"
+        common_checks "$LOG"
+        grep -ao "\[TB\] *[0-9]*: expect\[1\] seen" "$LOG" | sed "s/^\[TB\] *\([0-9]*\):.*/INFO: [$v]   PAYLOAD RESULT at cycle \1/"
+    done
     ;;
 *)
     echo "unknown test $TEST"; exit 2 ;;

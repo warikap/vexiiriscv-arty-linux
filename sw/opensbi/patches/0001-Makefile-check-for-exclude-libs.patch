@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Leon M. Busch-George" <leon@georgemail.eu>
+Date: Fri, 26 Jan 2024 16:21:24 +0100
+Subject: [PATCH 1/2] Makefile: check for --exclude-libs
+
+While writing to the dynsym is futile, the --exclude-libs options is not
+recognized by all linkers (e.g. riscv64-elf-ld.bfd).
+
+Signed-off-by: Leon M. Busch-George <leon@georgemail.eu>
+Reviewed-by: Anup Patel <anup@brainfault.org>
+(cherry picked from commit d1dad07cb88fbf601556b4df8ef2bac70fed7143)
+---
+ Makefile | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/Makefile b/Makefile
+index de4e73a0..630e35f5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -167,6 +167,9 @@ endif
+ # Check whether the linker supports creating PIEs
+ OPENSBI_LD_PIE := $(shell $(CC) $(CLANG_TARGET) $(RELAX_FLAG) $(USE_LD_FLAG) -fPIE -nostdlib -Wl,-pie -x c /dev/null -o /dev/null >/dev/null 2>&1 && echo y || echo n)
+ 
++# Check whether the linker supports --exclude-libs
++OPENSBI_LD_EXCLUDE_LIBS := $(shell $(CC) $(CLANG_TARGET) $(RELAX_FLAG) $(USE_LD_FLAG) "-Wl,--exclude-libs,ALL" -x c /dev/null -o /dev/null >/dev/null 2>&1 && echo y || echo n)
++
+ # Check whether the compiler supports -m(no-)save-restore
+ CC_SUPPORT_SAVE_RESTORE := $(shell $(CC) $(CLANG_TARGET) $(RELAX_FLAG) -nostdlib -mno-save-restore -x c /dev/null -o /dev/null 2>&1 | grep -e "-save-restore" >/dev/null && echo n || echo y)
+ 
+@@ -375,7 +378,9 @@ ASFLAGS		+=	$(firmware-asflags-y)
+ ARFLAGS		=	rcs
+ 
+ ELFFLAGS	+=	$(USE_LD_FLAG)
++ifeq ($(OPENSBI_LD_EXCLUDE_LIBS),y)
+ ELFFLAGS	+=	-Wl,--exclude-libs,ALL
++endif
+ ELFFLAGS	+=	-Wl,--build-id=none
+ ELFFLAGS	+=	$(platform-ldflags-y)
+ ELFFLAGS	+=	$(firmware-ldflags-y)

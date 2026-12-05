@@ -1,0 +1,23 @@
+`verilator_config
+// E4-VS: read-only access to a few core signals for the trap / MTOPI probe
+// in tb/tb_soc.cpp (built only into build/model_soc_probe, -DVEXII_PROBE).
+public_flat_rd -module "VexiiRiscv" -var "TrapPlugin_logic_harts_0_trap_fsm_stateReg"
+public_flat_rd -module "VexiiRiscv" -var "TrapPlugin_logic_harts_0_trap_fsm_buffer_trap_interrupt"
+public_flat_rd -module "VexiiRiscv" -var "TrapPlugin_logic_harts_0_trap_fsm_buffer_trap_code"
+public_flat_rd -module "VexiiRiscv" -var "TrapPlugin_logic_harts_0_trap_fsm_buffer_trap_targetPrivilege"
+public_flat_rd -module "VexiiRiscv" -var "TrapPlugin_logic_harts_0_trap_pending_pc"
+public_flat_rd -module "VexiiRiscv" -var "TrapPlugin_logic_harts_0_trap_pending_xret_targetPrivilege"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_privilege"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_ip_mtip"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_ie_mtie"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_ip_msip"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_ie_msie"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_status_mie"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_ideleg_st"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_ideleg_ss"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_ideleg_se"
+public_flat_rd -module "VexiiRiscv" -var "PrivilegedPlugin_logic_harts_0_m_topi_interrupt"
+public_flat_rd -module "VexiiRiscv" -var "CsrAccessPlugin_logic_fsm_stateReg"
+public_flat_rd -module "VexiiRiscv" -var "CsrAccessPlugin_logic_fsm_interface_read"
+public_flat_rd -module "VexiiRiscv" -var "CsrAccessPlugin_logic_fsm_readLogic_csrValue"
+public_flat_rd -module "VexiiRiscv" -var "REG_CSR_4016"

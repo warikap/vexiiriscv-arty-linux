@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+/*
+ * Digilent Arty A7-35 + VexiiRiscv (RV32IMA + Zicsr + Zifencei, M/S/U,
+ * Sv32 MMU, no PMP, no Sstc), single hart, everything on the MIG ui_clk
+ * (81.25 MHz).
+ *
+ * Shared by the standalone OpenSBI build (sw/opensbi, built into
+ * fw_payload as FW_FDT_PATH) and by Yocto (Linux 6.6, ttyS0).
+ *
+ * Memory map (see README.md):
+ *   0x0000_0000  boot ROM (not described: firmware never touches it)
+ *   0x8000_0000  DDR3 256 MiB
+ *   0x9200_1000  AXI UART16550 registers (IP base + 0x1000, stride 4)
+ *   0xF001_0000  CLINT (SiFive layout)
+ *   0xF0C0_0000  PLIC
+ *
+ * No reserved-memory node for OpenSBI here: OpenSBI 1.4 adds
+ * /reserved-memory/mmode_resv*@80000000 (no-map) for its own M-mode-only
+ * domain regions in fdt_reserved_memory_fixup(), independently of PMP.
+ */
+/dts-v1/;
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	compatible = "digilent,arty-a7-35-vexii";
+	model = "Arty A7-35 VexiiRiscv";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:500000n8";
+		/*
+		 * Plain "earlycon" takes the UART from stdout-path (8250 MMIO32
+		 * driver, no SBI dependency). earlycon=sbi would need
+		 * CONFIG_RISCV_SBI_V01 in Linux 6.6 (DBCN earlycon is 6.8+).
+		 */
+		bootargs = "console=ttyS0,500000 earlycon";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		/* CLINT mtime increments once per ui_clk cycle */
+		timebase-frequency = <81250000>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			reg = <0>;
+			status = "okay";
+			compatible = "riscv";
+			/*
+			 * Linux 6.6 prefers riscv,isa-base + riscv,isa-extensions
+			 * and falls back to riscv,isa; OpenSBI 1.4 reads
+			 * riscv,isa only. No C, F, D, V.
+			 */
+			riscv,isa = "rv32ima_zicsr_zifencei";
+			riscv,isa-base = "rv32i";
+			riscv,isa-extensions = "i", "m", "a", "zicntr", "zicsr",
+					       "zifencei";
+			mmu-type = "riscv,sv32";
+			clock-frequency = <81250000>;
+
+			cpu0_intc: interrupt-controller {
+				#address-cells = <0>;
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "riscv,cpu-intc";
+			};
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x10000000>;
+	};
+
+	soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "simple-bus";
+		ranges;
+
+		/* msip +0x0, mtimecmp +0x4000, mtime +0xbff8 */
+		clint: clint@f0010000 {
+			compatible = "sifive,clint0", "riscv,clint0";
+			reg = <0xf0010000 0x10000>;
+			interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
+		};
+
+		/* Context 0 = M (MEI), context 1 = S (SEI); level gateways only */
+		plic: interrupt-controller@f0c00000 {
+			compatible = "sifive,plic-1.0.0", "riscv,plic0";
+			reg = <0xf0c00000 0x400000>;
+			#address-cells = <0>;
+			#interrupt-cells = <1>;
+			interrupt-controller;
+			interrupts-extended = <&cpu0_intc 11>, <&cpu0_intc 9>;
+			riscv,ndev = <31>;
+		};
+
+		/*
+		 * AXI UART16550 at 0x9200_0000, 16550 registers from +0x1000,
+		 * one register per 32-bit word. Divisor 10 at 81.25 MHz gives
+		 * 507 812 bd (+1.56 %), the one rate of the whole boot. Level interrupt on PLIC source 1.
+		 */
+		uart0: serial@92001000 {
+			compatible = "ns16550a";
+			reg = <0x92001000 0x1000>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			clock-frequency = <81250000>;
+			current-speed = <500000>;
+			interrupt-parent = <&plic>;
+			interrupts = <1>;
+		};
+	};
+};

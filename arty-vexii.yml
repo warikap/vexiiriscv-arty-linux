@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT
+# kas configuration: VexiiRiscv on Digilent Arty A7-35 (Yocto scarthgap)
+#
+#   kas build arty-vexii.yml
+#     -> build/tmp/deploy/images/arty-vexii/fw_payload.{bin,elf}
+#        (upstream OpenSBI 1.4, generic platform, with the linux-yocto 6.6
+#        Image + bundled arty-image-initramfs at 0x80400000 and
+#        arty-vexii.dtb built in; load with tools/uart_load.py)
+#
+# Optional local-only settings (download/sstate mirrors, BB_NUMBER_THREADS,
+# ...) go into build/conf/site.conf, which kas does not overwrite.
+header:
+  version: 14
+
+machine: arty-vexii
+distro: poky
+# opensbi embeds the kernel, which bundles arty-image-initramfs
+target: opensbi
+
+local_conf_header:
+  arty: |
+    # Board settings: meta-arty-vexii/conf/machine/arty-vexii.conf
+    # Passwordless root login on ttyS0 (testing only!)
+    EXTRA_IMAGE_FEATURES += "empty-root-password allow-empty-password allow-root-login"
+    # BusyBox init + mdev, no sysvinit/systemd/udev (the image package list
+    # is in meta-arty-vexii/recipes-core/images/arty-image-initramfs.bb)
+    INIT_MANAGER = "mdev-busybox"
+  slim: |
+    # Initramfs-only system with a serial console: no graphics, no network
+    # file systems, no wireless; keeps the dependency tree small
+    DISTRO_FEATURES:remove = "x11 wayland opengl vulkan pulseaudio bluetooth wifi 3g nfc nfs zeroconf pci usbhost usbgadget alsa ptest gobject-introspection-data"
+    # No man pages / locales in the initramfs
+    IMAGE_LINGUAS = ""
+
+repos:
+  poky:
+    url: https://git.yoctoproject.org/poky
+    branch: scarthgap
+    commit: 1397cd85032d1582fa4f2512a3f378d71ca39291
+    layers:
+      meta:
+      meta-poky:
+
+  # local layer next to this file (no url = no fetch)
+  arty:
+    layers:
+      meta-arty-vexii:

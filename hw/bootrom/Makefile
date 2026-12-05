@@ -3,7 +3,9 @@
 #   make            build/bootrom.{elf,bin,lst,coe,mem}
 #   make size       section sizes and BRAM usage
 #   make check-isa  fail if the ELF contains C/F/D instructions
-#   make install    copy bootrom.coe / bootrom.mem next to this Makefile
+#   make install    copy bootrom.coe / bootrom.mem next to this Makefile, only
+#                   when the content differs (keeps the mtime, so no needless
+#                   bitstream rebuild)
 #                   (tracked in git, used by the block design)
 #   make clean
 #
@@ -14,7 +16,7 @@
 # (bitstream build).
 #
 # Options: MEMTEST_SIZE=<bytes> (default 1 MB), CPU_HZ=<Hz> (default 81.25 MHz),
-#          UART_BAUD=<bd> (default 1000000; divisor = round(CPU_HZ / 16 / UART_BAUD)),
+#          UART_BAUD=<bd> (default 500000; divisor = round(CPU_HZ / 16 / UART_BAUD)),
 #          BOOTROM_VERSION=<string>, BUILD_DATE=<string>
 #
 # BOOTROM_VERSION defaults to "src-" + the first 8 hex digits of a sha256
@@ -38,7 +40,7 @@ BRAM_WORDS := $(shell echo $$(($(BRAM_BYTES) / 4)))
 
 MEMTEST_SIZE    ?= 0x100000
 CPU_HZ          ?= 81250000
-UART_BAUD       ?= 1000000
+UART_BAUD       ?= 500000
 SRC_HASH_FILES   = $(sort $(wildcard *.c *.h *.S *.ld) Makefile \
                    $(filter-out %.pyc scripts/__pycache__,$(wildcard scripts/*)))
 BOOTROM_VERSION ?= src-$(shell sha256sum $(SRC_HASH_FILES) | sha256sum | cut -c1-8)
@@ -100,8 +102,10 @@ check-isa: $(TARGET).elf
 	sh scripts/check_isa.sh $(OBJDUMP) $<
 
 install: $(BUILD)/bootrom.coe $(BUILD)/bootrom.mem
-	cp $(BUILD)/bootrom.coe bootrom.coe
-	cp $(BUILD)/bootrom.mem bootrom.mem
+	@for f in bootrom.coe bootrom.mem; do \
+	  if cmp -s $(BUILD)/$$f $$f; then echo "install: $$f unchanged"; \
+	  else cp $(BUILD)/$$f $$f && echo "install: $$f updated"; fi; \
+	done
 
 clean:
 	rm -rf $(BUILD)
