@@ -51,7 +51,7 @@ ARCH_FLAGS := -march=rv32ima_zicsr_zifencei -mabi=ilp32
 CFLAGS  := $(ARCH_FLAGS) -Os -g -ffreestanding -nostdlib -fno-builtin \
            -ffunction-sections -fdata-sections -fno-common \
            -Wall -Wextra -Werror -std=gnu11 \
-           -DMEMTEST_SIZE=$(MEMTEST_SIZE)u -DCPU_HZ=$(CPU_HZ)u -DUART_BAUD=$(UART_BAUD)u \
+           -DCRC32_TABLES_IN_DDR -DMEMTEST_SIZE=$(MEMTEST_SIZE)u -DCPU_HZ=$(CPU_HZ)u -DUART_BAUD=$(UART_BAUD)u \
            -DBOOTROM_VERSION='"$(BOOTROM_VERSION)"' \
            $(if $(BUILD_DATE),-DBUILD_DATE='"$(BUILD_DATE)"')
 ASFLAGS := $(ARCH_FLAGS) -g

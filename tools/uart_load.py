@@ -1,33 +1,59 @@
 #!/usr/bin/env python3
 """Load an image into DDR through the VexiiRiscv Arty boot ROM (UART).
 
+An image is a sequence of one or more frames (hw/bootrom/image.h). Every
+frame but the last has entry = 0xFFFFFFFF ("more frames follow, do not
+jump"); the last frame carries the real entry, which must lie inside it.
+A one-frame image is the original protocol, unchanged.
+
 Protocol (see hw/bootrom/main.c), all words little-endian:
 
   sync         host drains RX and sends '?' (repeated every second) until
                the ROM prints its prompt line "Waiting for image ...\\r\\n",
                then waits for 100 ms of silence. The ROM is now idle and
                prints nothing on its own (skipped with --no-wait).
+  per frame:
   host -> ROM  header (24 B): magic 0x4C565242 ("BRVL"), load_addr, size,
-               entry, crc32(payload), crc32(first 20 header bytes)
+               entry (0xFFFFFFFF = not the last frame), crc32(payload),
+               crc32(first 20 header bytes)
   ROM -> host  'K' (accepted) or "E <reason>\\r\\n" (rejected); this must be
                the very first byte received after the header
   host -> ROM  payload in 64 KB blocks; after every full block the host
                waits for '.' (or "E <reason>\\r\\n") as the next received
                byte before sending the next block
-  ROM -> host  "OK\\r\\n" (crc ok) followed by "Jumping to 0x<entry>\\r\\n"
-               and the jump, or "CRC ERR\\r\\n" / "E <reason>\\r\\n"
+  ROM -> host  "OK\\r\\n" (crc ok) or "CRC ERR\\r\\n" / "E <reason>\\r\\n".
+               After "OK" the ROM prints the segment line
+               "UART: segment <n>: 0x<load> + <size> B, crc 0x<crc>, ...".
+               Not the last frame: the host waits for that line and sends
+               the next header at once (no new sync). Last frame:
+               "Jumping to 0x<entry>\\r\\n" follows and the ROM jumps;
+               everything after "OK" is shown as program output (a ROM
+               without segment support prints no segment line).
   Any other reply byte is a protocol error. After an error the ROM ignores
-  RX until the line is silent for 50 ms and prints the prompt again.
+  RX until the line is silent for 50 ms and prints the prompt again; the
+  whole sequence has to be sent again.
 
 Defaults: port $ARTY_UART or /dev/ttyUSB1, baud $ARTY_BAUD or 500000.
 
-Input: an ELF (PT_LOAD segments are merged into one contiguous image
-starting at the lowest physical address, entry taken from the ELF) or a
-raw binary (--addr, --entry).
+Input:
+  ELF  one frame per PT_LOAD segment with file data (p_filesz bytes from
+       p_paddr; the zero-filled p_memsz - p_filesz tail is not sent, the
+       program clears its .bss itself; --include-bss sends it). Segments
+       closer than --gap bytes (default 64 KB) are merged into one frame,
+       the hole in between sent as zeros. The frame holding the entry
+       point is sent last (the ROM jumps to the entry of the last frame),
+       the others in address order. --single merges everything into one
+       frame (old ROMs without segment support).
+  raw  binary: one frame at --addr (default 0x80000000), entry --entry.
+Zero runs inside the file data are always sent: the DDR is not zeroed
+before the load (DDR test patterns, earlier images), so skipping them
+would change the loaded program.
 
-Typical use: the OpenSBI fw_payload (generic platform, FDT and Linux
-built in), FW_TEXT_START = 0x80000000, which is also the default --addr:
-  tools/uart_load.py build/tmp/deploy/images/arty-vexii/fw_payload.bin
+Typical use: the OpenSBI fw_payload ELF (generic platform, FDT and Linux
+built in, FW_TEXT_START = 0x80000000, Linux at 0x80400000): two frames,
+OpenSBI (about 260 KB) and the Linux payload, without the 3.7 MB of zeros
+in between that the flat fw_payload.bin contains:
+  tools/uart_load.py build/tmp/deploy/images/arty-vexii/fw_payload.elf --term
 The ROM jumps to the entry in M-mode with a0 = mhartid (0), a1 = 0.
 
 Dependencies: Python 3 standard library + pyserial (not needed for
@@ -47,17 +73,23 @@ DEFAULT_BAUD = 500000       # must match UART_BAUD of the boot ROM (AXI UART1655
 MAGIC = 0x4C565242          # b"BRVL"
 SYNC_CMD = b"?"             # ROM reprints its prompt
 PROMPT = b"Waiting for image"
-GAP_WARN = 64 * 1024        # warn when PT_LOAD segments leave a bigger hole
+GAP_DEFAULT = 64 * 1024     # merge PT_LOAD segments closer than this
+ENTRY_CONTINUE = 0xFFFFFFFF # entry of a non-last frame: more frames follow
+FLASH_ALIGN = 4             # frame start alignment in the flash image
 HDR_FMT = "<6I"
 HDR_SIZE = 24
 BLOCK = 64 * 1024
 DDR_BASE = 0x80000000
 DDR_END = 0x90000000        # exclusive
+# The ROM keeps its CRC-32 tables in the last 4 KB of the DDR
+# (ROM_DDR_TABLES in hw/bootrom/platform.h): images must end below them
+IMAGE_DDR_END = DDR_END - 0x1000
 
 # Seconds to wait for ROM replies
 TMO_HDR = 2.0
 TMO_BLOCK = 10.0            # 64 KB @ 500 kbaud = 1.3 s
 TMO_FINAL = 5.0
+TMO_SEGLINE = 2.0           # segment line after "OK" of a non-last frame
 TMO_SYNC = 10.0             # default for --wait-timeout (covers the DDR test)
 QUIET = 0.1                 # silence after the prompt before the header
 
@@ -70,7 +102,9 @@ class LoadError(Exception):
 # Image preparation
 # ---------------------------------------------------------------------------
 def parse_elf(data, include_bss=False):
-    """Return (load_addr, image_bytes, entry) from an ELF file."""
+    """Return ([(paddr, bytes), ...] sorted by address, entry) from an ELF
+    file: one entry per PT_LOAD segment with file data (p_filesz bytes, or
+    p_memsz with include_bss, the tail zero-filled)."""
     if data[:4] != b"\x7fELF":
         raise LoadError("not an ELF file")
     ei_class, ei_data = data[4], data[5]
@@ -93,7 +127,7 @@ def parse_elf(data, include_bss=False):
     else:
         raise LoadError("bad ELF class")
 
-    segs = []
+    phdrs = []
     for i in range(e_phnum):
         f = struct.unpack_from(ph_fmt, data, e_phoff + i * e_phentsize)
         if ei_class == 1:
@@ -102,37 +136,62 @@ def parse_elf(data, include_bss=False):
             p_type, _flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz = f[:7]
         if p_type != 1 or p_memsz == 0:     # PT_LOAD only
             continue
-        segs.append((p_paddr, p_vaddr, p_offset, p_filesz, p_memsz))
-    if not segs:
+        if p_filesz > p_memsz or p_offset + p_filesz > len(data):
+            raise LoadError(f"bad PT_LOAD at 0x{p_paddr:08x}")
+        phdrs.append((p_paddr, p_vaddr, p_offset, p_filesz, p_memsz))
+    if not phdrs:
         raise LoadError("ELF has no PT_LOAD segments")
 
-    if include_bss:
-        span = [(s[0], s[0] + s[4]) for s in segs]
-    else:
-        span = [(s[0], s[0] + s[3]) for s in segs if s[3]]
-        if not span:
-            raise LoadError("ELF has no file-backed PT_LOAD data")
-    lo = min(a for a, _ in span)
-    hi = max(b for _, b in span)
-    end = None
-    for a, b in sorted(span):
-        if end is not None and a - end > GAP_WARN:
-            sys.stderr.write(f"uart_load: warning: {a - end} B gap between "
-                             f"PT_LOAD segments (0x{end:08x}-0x{a:08x}) is "
-                             f"sent as zeros\n")
-        end = b if end is None else max(end, b)
-    img = bytearray(hi - lo)
-    for paddr, _v, off, filesz, _m in segs:
-        if filesz and paddr >= lo:
-            img[paddr - lo:paddr - lo + filesz] = data[off:off + filesz]
+    segs = []
+    for paddr, _v, off, filesz, memsz in phdrs:
+        size = memsz if include_bss else filesz
+        if size:
+            body = data[off:off + filesz] + bytes(size - filesz)
+            segs.append((paddr, body))
+    if not segs:
+        raise LoadError("ELF has no file-backed PT_LOAD data")
+    segs.sort(key=lambda s: s[0])
 
     # e_entry is virtual; translate through the segment containing it
     entry = e_entry
-    for paddr, vaddr, _o, _f, memsz in segs:
+    for paddr, vaddr, _o, _f, memsz in phdrs:
         if vaddr <= e_entry < vaddr + memsz:
             entry = e_entry - vaddr + paddr
             break
-    return lo, bytes(img), entry
+    return segs, entry
+
+
+def merge_segments(segs, gap):
+    """Merge address-sorted (addr, bytes) segments whose distance is at
+    most 'gap' bytes (overlapping ones always); holes become zeros."""
+    out = []
+    for addr, body in segs:
+        if out:
+            pa, pb = out[-1]
+            if addr <= pa + len(pb) + gap:
+                buf = bytearray(pb)
+                end = addr - pa + len(body)
+                if end > len(buf):
+                    buf += bytes(end - len(buf))
+                buf[addr - pa:end] = body
+                out[-1] = (pa, bytes(buf))
+                continue
+        out.append((addr, bytes(body)))
+    return out
+
+
+def make_frames(segs, entry):
+    """Order the segments as frames: the one holding the entry last, the
+    others in address order. Returns [(load_addr, payload, entry_field)]."""
+    last = [i for i, (a, b) in enumerate(segs) if a <= entry < a + len(b)]
+    if not last:
+        raise LoadError(f"entry 0x{entry:08x} is not inside any loaded "
+                        f"segment")
+    k = last[0]
+    order = [s for i, s in enumerate(segs) if i != k] + [segs[k]]
+    frames = [(a, b, ENTRY_CONTINUE) for a, b in order[:-1]]
+    frames.append((order[-1][0], order[-1][1], entry))
+    return frames
 
 
 def build_frame_header(load_addr, payload, entry):
@@ -143,14 +202,46 @@ def build_frame_header(load_addr, payload, entry):
 
 
 def check_range(load_addr, size, entry):
+    """Per-frame checks of the ROM (image_parse_header). entry is not
+    checked for ENTRY_CONTINUE."""
     if size == 0:
         raise LoadError("empty image")
-    if not (DDR_BASE <= load_addr < DDR_END) or size > DDR_END - load_addr:
+    if not (DDR_BASE <= load_addr < IMAGE_DDR_END) or size > IMAGE_DDR_END - load_addr:
         raise LoadError(f"image 0x{load_addr:08x}+0x{size:x} outside DDR "
-                        f"0x{DDR_BASE:08x}-0x{DDR_END - 1:08x}")
+                        f"0x{DDR_BASE:08x}-0x{IMAGE_DDR_END - 1:08x} "
+                        f"(the last 4 KB hold the ROM CRC tables)")
+    if entry == ENTRY_CONTINUE:
+        return
     if entry & 3 or not (load_addr <= entry < load_addr + size):
         raise LoadError(f"entry 0x{entry:08x} misaligned or outside the image "
                         f"0x{load_addr:08x}-0x{load_addr + size - 1:08x}")
+
+
+def check_frames(frames):
+    """Check every frame and the sequence: only the last frame has a real
+    entry."""
+    if not frames:
+        raise LoadError("no frames")
+    for i, (addr, payload, entry) in enumerate(frames):
+        last = i == len(frames) - 1
+        if last == (entry == ENTRY_CONTINUE):
+            raise LoadError("only the last frame may (and must) have a real "
+                            "entry point")
+        check_range(addr, len(payload), entry)
+
+
+def flash_image(frames):
+    """Flash layout: the frames back to back, each starting at a
+    FLASH_ALIGN boundary (zero padding between them, never sent on the
+    UART). Returns (bytes, [offset of each frame])."""
+    out = bytearray()
+    offs = []
+    for addr, payload, entry in frames:
+        out += bytes(-len(out) % FLASH_ALIGN)
+        offs.append(len(out))
+        out += build_frame_header(addr, payload, entry)
+        out += payload
+    return bytes(out), offs
 
 
 # ---------------------------------------------------------------------------
@@ -262,45 +353,88 @@ def progress(sent, total, t0, out=sys.stderr):
     out.flush()
 
 
-def send_image(link, header, payload, quiet=False, wait=True,
-               wait_timeout=TMO_SYNC):
-    """Run the protocol on an open Link. Raises LoadError on failure.
-    Returns bytes received after "OK\\r\\n" (start of the program output)."""
-    if wait:
-        link.sync(wait_timeout)
-    else:
-        link.drain()
-
-    link.write(header)
-    reply(link, b"K", TMO_HDR, "header rejected")
-
-    total = len(payload)
-    t0 = time.monotonic()
+def _send_payload(link, payload, prog, quiet):
+    """Send one payload in 64 KB blocks with '.' flow control."""
     sent = 0
-    while sent < total:
+    while sent < len(payload):
         blk = payload[sent:sent + BLOCK]
         link.write(blk)
         sent += len(blk)
+        prog[0] += len(blk)
         if len(blk) == BLOCK:
             # Flow control: at most one 64 KB block in flight
             reply(link, b".", TMO_BLOCK, "transfer aborted")
         if not quiet:
-            progress(sent, total, t0)
+            progress(prog[0], prog[1], prog[2])
 
+
+def _final_reply(link):
+    """Read the line after the payload; raise LoadError unless "OK"."""
     first = link.byte(TMO_FINAL)
     res = link.line(first, TMO_FINAL)
-    el = time.monotonic() - t0
-    if not quiet:
-        sys.stderr.write("\n")
     if res == "OK":
-        sys.stderr.write(f"uart_load: {total} B in {el:.2f} s "
-                         f"({total / el / 1024:.1f} KB/s), CRC OK\n")
-        return link.take_rest()
+        return
     if res == "CRC ERR":
         raise LoadError("ROM reported CRC ERR")
     if res.startswith("E "):
         raise LoadError("transfer aborted: " + res)
     raise LoadError(f"unexpected final reply {res!r}")
+
+
+def send_frames(link, frames, quiet=False, wait=True, wait_timeout=TMO_SYNC):
+    """Run the protocol for a frame sequence [(load_addr, payload, entry)]
+    on an open Link. Raises LoadError on failure. Returns bytes received
+    after the "OK\\r\\n" of the last frame (start of the program output)."""
+    if wait:
+        link.sync(wait_timeout)
+    else:
+        link.drain()
+
+    total = sum(len(p) for _a, p, _e in frames)
+    prog = [0, total, time.monotonic()]
+    for i, (addr, payload, entry) in enumerate(frames):
+        link.write(build_frame_header(addr, payload, entry))
+        reply(link, b"K", TMO_HDR, f"segment {i + 1} header rejected")
+        _send_payload(link, payload, prog, quiet)
+        _final_reply(link)
+        if entry != ENTRY_CONTINUE:
+            break
+        # Segment line, then the ROM waits for the next header
+        seg = link.line(b"", TMO_SEGLINE)
+        if not (seg.startswith(f"UART: segment {i + 1}:")
+                and seg.endswith("more follow")):
+            raise LoadError(f"segment {i + 1}: unexpected segment line "
+                            f"{seg!r}")
+
+    el = time.monotonic() - prog[2]
+    if not quiet:
+        sys.stderr.write("\n")
+    sys.stderr.write(f"uart_load: {total} B in {len(frames)} segment(s) in "
+                     f"{el:.2f} s ({total / el / 1024:.1f} KB/s), CRC OK\n")
+    return link.take_rest()
+
+
+def send_image(link, header, payload, quiet=False, wait=True,
+               wait_timeout=TMO_SYNC):
+    """One-frame load with a prebuilt header (kept for existing callers).
+    Raises LoadError on failure. Returns bytes received after "OK\\r\\n"."""
+    _m, addr, _s, entry, _c, _h = struct.unpack(HDR_FMT, header)
+    if header != build_frame_header(addr, payload, entry):
+        # Deliberately broken headers (tests) are sent as they are
+        if wait:
+            link.sync(wait_timeout)
+        else:
+            link.drain()
+        link.write(header)
+        reply(link, b"K", TMO_HDR, "header rejected")
+        prog = [0, len(payload), time.monotonic()]
+        _send_payload(link, payload, prog, quiet)
+        if not quiet:
+            sys.stderr.write("\n")
+        _final_reply(link)
+        return link.take_rest()
+    return send_frames(link, [(addr, payload, entry)], quiet, wait,
+                       wait_timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -376,11 +510,18 @@ def main(argv=None):
                     help="entry point (default: ELF e_entry or --addr)")
     ap.add_argument("--include-bss", action="store_true",
                     help="ELF: send zeroed .bss (memsz) tails too")
+    ap.add_argument("--gap", type=auto_int, default=GAP_DEFAULT,
+                    help="ELF: merge segments closer than this many bytes "
+                         "into one frame (default 0x10000 = 64 KB)")
+    ap.add_argument("--single", action="store_true",
+                    help="ELF: one frame for all segments (holes as zeros), "
+                         "for boot ROMs without segment support")
     ap.add_argument("--term", action="store_true",
                     help="stay in a simple terminal after the jump")
     ap.add_argument("--dry-run", metavar="OUT",
-                    help="write the frame (header + payload) to OUT "
-                         "instead of a serial port")
+                    help="write the frames (flash image layout: frames back "
+                         "to back, 4-byte aligned) to OUT instead of a "
+                         "serial port")
     ap.add_argument("-q", "--quiet", action="store_true",
                     help="no progress bar")
     args = ap.parse_args(argv)
@@ -388,30 +529,39 @@ def main(argv=None):
     data = open(args.file, "rb").read()
     try:
         if data[:4] == b"\x7fELF":
-            load_addr, payload, entry = parse_elf(data, args.include_bss)
+            segs, entry = parse_elf(data, args.include_bss)
+            gap = (1 << 32) if args.single else args.gap
+            segs = merge_segments(segs, gap)
             kind = "ELF"
         else:
-            load_addr, payload, entry = args.addr, data, args.addr
+            segs, entry = [(args.addr, data)], args.addr
             kind = "bin"
         if args.entry is not None:
             entry = args.entry
-        check_range(load_addr, len(payload), entry)
+        frames = make_frames(segs, entry)
+        check_frames(frames)
     except LoadError as e:
         sys.exit(f"uart_load: {e}")
 
-    header = build_frame_header(load_addr, payload, entry)
-    _m, _a, _s, _e, crc_pl, crc_hdr = struct.unpack(HDR_FMT, header)
-    sys.stderr.write(
-        f"uart_load: {args.file} ({kind}) load=0x{load_addr:08x} "
-        f"size={len(payload)} entry=0x{entry:08x} crc=0x{crc_pl:08x} "
-        f"hdr_crc=0x{crc_hdr:08x}\n")
+    total = sum(len(p) for _a, p, _e in frames)
+    img, offs = flash_image(frames)
+    sys.stderr.write(f"uart_load: {args.file} ({kind}) {len(frames)} "
+                     f"segment(s), {total} B, entry=0x{entry:08x}\n")
+    for i, ((addr, payload, ent), off) in enumerate(zip(frames, offs)):
+        hdr = build_frame_header(addr, payload, ent)
+        _m, _a, _s, _e, crc_pl, crc_hdr = struct.unpack(HDR_FMT, hdr)
+        what = "more follow" if ent == ENTRY_CONTINUE else f"last, entry=0x{ent:08x}"
+        sys.stderr.write(
+            f"uart_load:   segment {i + 1}: load=0x{addr:08x} "
+            f"size={len(payload)} end=0x{addr + len(payload):08x} "
+            f"crc=0x{crc_pl:08x} hdr_crc=0x{crc_hdr:08x} "
+            f"image_off=0x{off:06x} ({what})\n")
 
     if args.dry_run:
         with open(args.dry_run, "wb") as f:
-            f.write(header)
-            f.write(payload)
-        sys.stderr.write(f"uart_load: frame written to {args.dry_run} "
-                         f"({HDR_SIZE + len(payload)} B)\n")
+            f.write(img)
+        sys.stderr.write(f"uart_load: frames written to {args.dry_run} "
+                         f"({len(img)} B)\n")
         return 0
 
     try:
@@ -426,8 +576,8 @@ def main(argv=None):
 
     with ser:
         try:
-            rest = send_image(Link(ser), header, payload, args.quiet,
-                              not args.no_wait, args.wait_timeout)
+            rest = send_frames(Link(ser), frames, args.quiet,
+                               not args.no_wait, args.wait_timeout)
         except LoadError as e:
             sys.stderr.write("\n")
             sys.exit(f"uart_load: {e}")

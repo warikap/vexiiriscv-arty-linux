@@ -2,8 +2,9 @@
  * VexiiRiscv Arty boot ROM linker script.
  * Single 32 KB BRAM region at 0x00000000 (AXI BRAM controller on pBus,
  * writable, uncached): code + read-only data + bss + stack.
- * Nothing of the ROM lives in DDR, so the whole DDR is free for the
- * loaded image (OpenSBI fw_payload at 0x80000000).
+ * Only the CRC-32 tables live in DDR (last 4 KB, ROM_DDR_TABLES in
+ * platform.h); the rest of the DDR is free for the loaded image (OpenSBI
+ * fw_payload at 0x80000000).
  *
  * Initialised writable data (.data/.sdata) is not allowed: the BRAM is
  * loaded only by the bitstream, so after a warm reset (CPU reset without

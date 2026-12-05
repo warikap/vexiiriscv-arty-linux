@@ -20,6 +20,17 @@
 #define DDR_SIZE            (256u * 1024u * 1024u)
 #define DDR_END             (DDR_BASE + DDR_SIZE)      /* exclusive: 0x90000000 */
 
+/* The last 4 KB of the DDR hold the ROM CRC-32 tables (crc32.c). Data
+ * accesses to the BRAM go over the uncached pBus (one AXI-Lite round trip
+ * per load), while the DDR is cached by the D$: four table lookups per
+ * 32-bit word from the BRAM would make the QSPI copy loop CPU bound.
+ * Images must end below ROM_DDR_TABLES (checked by image_parse_header and
+ * tools/uart_load.py); the area is free for the loaded program after the
+ * jump. */
+#define ROM_DDR_RESERVE     (4u * 1024u)
+#define ROM_DDR_TABLES      (DDR_END - ROM_DDR_RESERVE)    /* 0x8FFFF000 */
+#define IMAGE_DDR_END       ROM_DDR_TABLES                 /* exclusive */
+
 #define UART_BASE           0x92000000u     /* AXI UART16550 (PG143) */
 #define QSPI_BASE           0x93000000u
 #define GPIO_BASE           0x94000000u
@@ -30,8 +41,10 @@
 
 /* SPI configuration flash (s25fl128s / mt25ql128, 16 MB, 3-byte addresses):
  *   0x000000 - 0x3FFFFF  FPGA bitstream (written by vivado.mk 'make mcs')
- *   0x400000 - 0xFFFFFF  boot image: UART frame (24-byte header + payload),
- *                        see tools/mk-flash-img.sh */
+ *   0x400000 - 0xFFFFFF  boot image: one or more UART frames (24-byte
+ *                        header + payload each, 4-byte aligned, the last
+ *                        one with the real entry), see image.h and
+ *                        tools/mk-flash-img.sh */
 #define FLASH_SIZE          (16u * 1024u * 1024u)
 #define FLASH_IMG_OFFSET    0x00400000u
 
@@ -107,6 +120,19 @@ static inline uint32_t rdcycle(void)
     uint32_t v;
     __asm__ volatile ("rdcycle %0" : "=r"(v));
     return v;
+}
+
+/* Full 64-bit mcycle (the low half wraps after 52.9 s at 81.25 MHz) */
+static inline uint64_t rdcycle64(void)
+{
+    uint32_t hi, lo, hi2;
+
+    do {
+        hi  = csr_read(mcycleh);
+        lo  = csr_read(mcycle);
+        hi2 = csr_read(mcycleh);
+    } while (hi != hi2);
+    return ((uint64_t)hi << 32) | lo;
 }
 
 /* ------------------------------------------------------------------ */

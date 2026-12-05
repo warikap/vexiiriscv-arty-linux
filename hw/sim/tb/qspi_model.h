@@ -88,6 +88,13 @@ struct SpiFlash {
     uint64_t commands = 0, read_bytes = 0, warnings = 0, unknown = 0;
     int log_max = 64;           // command log lines (-1 = all)
     uint64_t logged = 0;
+    // data phase timing of READ/FAST_READ (E6.2-VS): 'now' is set by the
+    // controller model (CPU cycle of the word being shifted); all bytes of one
+    // 32-bit transfer word share the cycle of its completion
+    uint64_t now = 0;
+    uint64_t d_first = 0, d_last = 0;           // current command
+    uint64_t rd_big_cmds = 0, rd_big_words = 0, rd_big_span = 0;   // READs with >= 1024 data bytes
+    uint64_t rd_max_bytes = 0, rd_max_span = 0;                    // largest READ
 
     void set_id(const std::string &vendor) {
         if (vendor == "micron") id = {0x20, 0xBA, 0x18, 0x10, 0x00, 0x00};   // MT25QL128
@@ -122,6 +129,13 @@ struct SpiFlash {
         }
         commands++;
         op_count[op]++;
+        if ((op == 0x03 || op == 0x0B) && data_bytes >= 1024) {
+            // span between the first and the last data word = (words - 1) word times
+            rd_big_cmds++;
+            rd_big_words += data_bytes / 4 - 1;
+            rd_big_span += d_last - d_first;
+            if (data_bytes > rd_max_bytes) { rd_max_bytes = data_bytes; rd_max_span = d_last - d_first; }
+        }
         if (op == 0x03 || op == 0x0B) {
             if (nbytes < 4 || (op == 0x0B && nbytes < 5)) {
                 warnings++;
@@ -131,7 +145,8 @@ struct SpiFlash {
         if (log_max < 0 || logged < (uint64_t)log_max) {
             logged++;
             if (op == 0x03 || op == 0x0B)
-                QSPI_LOG("flash cmd 0x%02x %s addr=0x%06x data=%u bytes", op, op_name(op), start_addr, data_bytes);
+                QSPI_LOG("flash cmd 0x%02x %s addr=0x%06x data=%u bytes, data phase %llu cycles", op, op_name(op),
+                         start_addr, data_bytes, (unsigned long long)(data_bytes ? d_last - d_first : 0));
             else
                 QSPI_LOG("flash cmd 0x%02x %s, %d bytes incl. opcode", op, op_name(op), nbytes);
             if (log_max >= 0 && logged == (uint64_t)log_max) QSPI_LOG("(further flash commands not logged)");
@@ -167,6 +182,8 @@ struct SpiFlash {
             if (op == 0x0B && n == 4) return 0xFF;       // 8 dummy clocks
             uint8_t v = mem[addr];
             addr = (addr + 1) & (SIZE - 1);              // wraps at the end of the array
+            if (data_bytes == 0) d_first = now;
+            d_last = now;
             data_bytes++;
             read_bytes++;
             return v;
@@ -207,6 +224,9 @@ struct AxiQspi {
     uint64_t cyc = 0, bytes = 0, first_xfer = 0, last_xfer = 0, drr_reads = 0, dtr_writes = 0;
     uint64_t first_data = 0, last_data = 0;     // cycles of the first/last flash data byte
     uint64_t startup_lost_clocks = 0;           // SCK cycles still swallowed by STARTUPE2
+    // cycles with SS0 asserted but no word shifting (TX FIFO empty or the
+    // master inhibited): the software did not keep the FIFO filled
+    uint64_t ss_idle = 0;
     uint64_t warnings = 0, drr_empty_reads = 0, tx_drops = 0, rx_overruns = 0, nocs_bytes = 0, resets = 0;
     bool warned_mode = false;
 
@@ -330,6 +350,7 @@ struct AxiQspi {
                 int nb = bits / 8;
                 uint32_t word = (spicr & CR_LSB) ? rev_word(sh) : sh;
                 uint32_t rword = 0;
+                flash.now = cyc;
                 for (int k = nb - 1; k >= 0; k--) {
                     uint8_t mosi = (uint8_t)(word >> (8 * k));
                     uint8_t miso;
@@ -372,6 +393,7 @@ struct AxiQspi {
             }
             return;
         }
+        if (flash.selected) ss_idle++;
         if (can_start()) {
             start_byte(start_cycles);
             if (left > 1) left--;   // this cycle already counts

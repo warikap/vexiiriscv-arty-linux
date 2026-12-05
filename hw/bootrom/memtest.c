@@ -26,8 +26,8 @@
 /* main.c tests [DDR_BASE, DDR_BASE + MEMTEST_SIZE); the eviction window
  * then goes right after the range and must stay inside the DDR (with
  * base == DDR_BASE there is no room for it before the range). */
-#if MEMTEST_SIZE > DDR_SIZE - EVICT_BYTES
-#error "MEMTEST_SIZE too large: the eviction window would leave the DDR"
+#if MEMTEST_SIZE > DDR_SIZE - ROM_DDR_RESERVE - EVICT_BYTES
+#error "MEMTEST_SIZE too large: the eviction window would reach the ROM CRC tables"
 #endif
 #if MEMTEST_SIZE < 256u || (MEMTEST_SIZE % 4u) != 0
 #error "MEMTEST_SIZE must be a multiple of 4 and at least 256 bytes"

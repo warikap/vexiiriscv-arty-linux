@@ -1,13 +1,14 @@
 /*
  * CRC-32 (zlib compatible). The byte table and the three extra
- * slicing-by-4 tables live in .bss and are generated at boot, which keeps
- * the ROM image small.
+ * slicing-by-4 tables are generated at boot, which keeps the ROM image
+ * small; in the ROM they live in the last 4 KB of the DDR (see crc32.h).
  */
 #include "crc32.h"
 
+#ifndef CRC32_TABLES_IN_DDR
 uint32_t crc32_table[256];
-/* crc32_table_s4[k][i]: crc32_table[i] advanced by k + 1 zero bytes */
 uint32_t crc32_table_s4[3][256];
+#endif
 
 void crc32_init(void)
 {

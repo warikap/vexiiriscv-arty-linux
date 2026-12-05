@@ -14,9 +14,9 @@ uint32_t get_le32(const uint8_t *p)
 
 int in_ddr(uint32_t addr, uint32_t size)
 {
-    if (addr < DDR_BASE || addr >= DDR_END)
+    if (addr < DDR_BASE || addr >= IMAGE_DDR_END)
         return 0;
-    return size <= DDR_END - addr;
+    return size <= IMAGE_DDR_END - addr;
 }
 
 const char *image_parse_header(const uint8_t raw[IMAGE_HDR_SIZE],
@@ -37,6 +37,8 @@ const char *image_parse_header(const uint8_t raw[IMAGE_HDR_SIZE],
         return "size";
     if (!in_ddr(h->load_addr, h->size))
         return "range";
+    if (h->entry == IMAGE_ENTRY_CONTINUE)
+        return NULL;
     /* size >= 1 and the range check above guarantee no overflow here */
     if ((h->entry & 3u) || h->entry < h->load_addr ||
         h->entry - h->load_addr >= h->size)

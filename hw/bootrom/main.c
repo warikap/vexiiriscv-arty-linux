@@ -5,17 +5,23 @@
  * UART (see the protocol description below and tools/uart_load.py).
  *
  * With sw[0] = 1 the ROM first boots from the SPI configuration flash:
- * the same frame (header + payload) is read from FLASH_IMG_OFFSET through
- * the AXI Quad SPI controller (see boot_from_qspi, tools/mk-flash-img.sh);
- * on any error it reports the reason and falls back to the UART loader.
+ * the same frames (header + payload) are read from FLASH_IMG_OFFSET
+ * through the AXI Quad SPI controller (see boot_from_qspi,
+ * tools/mk-flash-img.sh); on any error it reports the reason and falls
+ * back to the UART loader.
  *
- * UART load protocol (all words little-endian):
+ * An image is a sequence of one or more frames (image.h): every frame but
+ * the last has entry = 0xFFFFFFFF (IMAGE_ENTRY_CONTINUE: load, do not
+ * jump); the last frame has the real entry, inside that last frame. A
+ * one-frame image is the original protocol, unchanged.
+ *
+ * UART load protocol (all words little-endian), per frame:
  *
  *   host -> ROM  header, 24 bytes:
  *       u32 magic       0x4C565242 ('B','R','V','L' on the wire)
  *       u32 load_addr   destination in DDR
  *       u32 size        payload size in bytes (> 0)
- *       u32 entry       jump address
+ *       u32 entry       jump address, or 0xFFFFFFFF = more frames follow
  *       u32 crc_payload zlib crc32 of the payload
  *       u32 crc_header  zlib crc32 of the preceding 20 header bytes
  *   ROM -> host  'K'                       header accepted
@@ -23,17 +29,26 @@
  *                    timeout  no byte for 2 s inside the frame
  *                    overrun  RX FIFO overrun (bytes were lost)
  *                    frame    RX framing error
+ *                    magic    the bytes after a non-last frame are not
+ *                             the magic of the next frame
  *                    hdr-crc  header crc mismatch
  *                    size     size == 0
- *                    range    [load_addr, load_addr+size) not inside DDR
- *                    entry    entry not word aligned or outside
- *                             [load_addr, load_addr+size)
+ *                    range    [load_addr, load_addr+size) not inside
+ *                             DDR below IMAGE_DDR_END
+ *                    entry    entry (other than 0xFFFFFFFF) not word
+ *                             aligned or outside [load_addr, load_addr+size)
  *   host -> ROM  payload in blocks of 64 KB (the last block may be shorter)
  *   ROM -> host  '.' after every complete 64 KB block
  *                (the host must not send the next block before it gets
  *                 the '.', so at most one block is ever in flight)
  *                "E <reason>\r\n" on timeout / overrun / frame error
- *   ROM -> host  "OK\r\n"       crc matches; ROM prints
+ *   ROM -> host  "OK\r\n" followed by the segment line
+ *                "UART: segment <n>: 0x<load> + <size> B, crc 0x<crc>,
+ *                 more follow\r\n" (non-last frame) or "..., last\r\n"
+ *                crc matches. Non-last frame: the host sends the next
+ *                header once the segment line is complete; the ROM
+ *                expects its magic as the next 4 bytes (2 s timeout per
+ *                byte). Last frame: the ROM prints
  *                               "Jumping to 0x<entry>\r\n", executes
  *                               'fence; fence.i' (D$ write-back + I$
  *                               invalidate) and jumps to entry in M-mode,
@@ -41,6 +56,9 @@
  *                               a1 = 0 (OpenSBI fw_payload uses its
  *                               built-in FDT)
  *                "CRC ERR\r\n"  crc mismatch
+ *
+ * Any error aborts the whole sequence (segments already loaded are
+ * discarded: the host has to start over with the first frame).
  *
  * After any error ("E ...", "CRC ERR") the ROM discards RX bytes until the
  * line has been silent for 50 ms (leftovers of the payload must not be
@@ -204,68 +222,71 @@ static void __attribute__((noreturn)) boot_image(uint32_t entry)
 /* Boot from the SPI configuration flash (sw[0] = 1)                   */
 /* ------------------------------------------------------------------ */
 /*
- * The flash holds the UART frame (24-byte header + payload, written by
- * tools/mk-flash-img.sh) at FLASH_IMG_OFFSET. The header is validated
- * exactly like a UART header, plus a check that the payload fits in the
- * flash; the payload is copied to DDR in QSPI_PIECE transactions and its
- * crc32 is computed on the fly.
+ * The flash holds a sequence of UART frames (24-byte header + payload,
+ * written by tools/mk-flash-img.sh) from FLASH_IMG_OFFSET on, each frame
+ * starting at the next IMAGE_FLASH_ALIGN boundary after the previous
+ * payload. Every header is validated exactly like a UART header, plus a
+ * check that the payload fits in the flash; the payload is copied to DDR
+ * in QSPI_PIECE transactions and its crc32 is computed on the fly. The
+ * frames are loaded one after the other until the last one (entry !=
+ * IMAGE_ENTRY_CONTINUE); a sequence running into the flash end without a
+ * last frame is an error.
  */
 #define QSPI_PIECE          (512u * 1024u)  /* one '.' per piece */
-#define FLASH_IMG_MAX       (FLASH_SIZE - FLASH_IMG_OFFSET - IMAGE_HDR_SIZE)
 
 static const char *qspi_err_reason(int rc)
 {
     return rc == QSPI_ERR_TIMEOUT ? "spi timeout" : "no controller";
 }
 
-/* Returns NULL with *entry set when the image is in DDR, else a reason */
-static const char *qspi_load(uint32_t *entry)
+/* Print "<n> segment" / "<n> segments" */
+static void put_segments(uint32_t n)
+{
+    uart_putdec(n);
+    uart_puts(n == 1u ? " segment" : " segments");
+}
+
+/* Copy one frame (header at flash offset off) to DDR. Returns NULL with
+ * *h filled in, else a reason. */
+static const char *qspi_load_frame(uint32_t off, uint32_t seg,
+                                   struct image_hdr *h)
 {
     uint32_t raw_w[IMAGE_HDR_SIZE / 4u];        /* word aligned for qspi_read */
     uint8_t *raw = (uint8_t *)raw_w;
-    struct image_hdr h;
-    uint32_t id, crc = 0;
+    uint32_t crc = 0;
     const char *bad;
     int rc;
 
-    if ((rc = qspi_init()) != 0)
-        return qspi_err_reason(rc);
-
-    if ((rc = qspi_read_id(&id)) != 0)
-        return qspi_err_reason(rc);
-    uart_puts("QSPI: JEDEC ID ");
-    uart_puthex(id);
-    uart_puts(", FIFO ");
-    uart_putdec(qspi_fifo_depth());
-    uart_puts(" words\n");
-    if (id == 0 || id == 0x00ffffffu)
-        return "no flash";
-
-    if ((rc = qspi_read(FLASH_IMG_OFFSET, raw, IMAGE_HDR_SIZE, &crc)) != 0)
+    if ((rc = qspi_read(off, raw, IMAGE_HDR_SIZE, &crc)) != 0)
         return qspi_err_reason(rc);
     if (get_le32(raw) == 0xffffffffu)
-        return "no image (erased flash)";
-    if ((bad = image_parse_header(raw, &h)) != NULL)
+        return seg == 1u ? "no image (erased flash)"
+                         : "missing segment (erased flash)";
+    if ((bad = image_parse_header(raw, h)) != NULL)
         return bad;
-    if (h.size > FLASH_IMG_MAX)
+    /* off <= FLASH_SIZE - IMAGE_HDR_SIZE is guaranteed by the caller */
+    if (h->size > FLASH_SIZE - IMAGE_HDR_SIZE - off)
         return "size (beyond flash end)";
 
     uart_puts("QSPI: image load=");
-    uart_puthex(h.load_addr);
+    uart_puthex(h->load_addr);
     uart_puts(" size=");
-    uart_putdec(h.size);
+    uart_putdec(h->size);
     uart_puts(" entry=");
-    uart_puthex(h.entry);
-    uart_puts("\n");
+    uart_puthex(h->entry);
+    uart_puts(" (segment ");
+    uart_putdec(seg);
+    uart_puts(" at ");
+    uart_puthex(off);
+    uart_puts(h->entry == IMAGE_ENTRY_CONTINUE ? ", more follow)\n"
+                                               : ", last)\n");
 
-    led_set(LED_RX);
-    uint8_t *dst = (uint8_t *)h.load_addr;
-    uint32_t src = FLASH_IMG_OFFSET + IMAGE_HDR_SIZE;
+    uint8_t *dst = (uint8_t *)h->load_addr;
+    uint32_t src = off + IMAGE_HDR_SIZE;
     uint32_t state = 0xffffffffu;
-    uint32_t t0 = rdcycle();
 
-    for (uint32_t done = 0; done < h.size; ) {
-        uint32_t n = h.size - done;
+    for (uint32_t done = 0; done < h->size; ) {
+        uint32_t n = h->size - done;
         if (n > QSPI_PIECE)
             n = QSPI_PIECE;
         if ((rc = qspi_read(src + done, dst + done, n, &state)) != 0) {
@@ -276,20 +297,75 @@ static const char *qspi_load(uint32_t *entry)
         uart_putc('.');
         led_toggle(LED_ACT);
     }
-
-    uint32_t ms = (rdcycle() - t0) / (CPU_HZ / 1000u);
     uart_puts("\n");
-    if (~state != h.crc_payload)
+    if (~state != h->crc_payload)
         return "CRC ERR";
 
+    uart_puts("QSPI: segment ");
+    uart_putdec(seg);
+    uart_puts(": ");
+    uart_puthex(h->load_addr);
+    uart_puts(" + ");
+    uart_putdec(h->size);
+    uart_puts(" B, crc ");
+    uart_puthex(h->crc_payload);
+    uart_puts(" OK\n");
+    return NULL;
+}
+
+/* Returns NULL with *entry set when the image is in DDR, else a reason */
+static const char *qspi_load(uint32_t *entry)
+{
+    struct image_hdr h;
+    uint32_t id, off, seg, total = 0;
+    const char *bad;
+    int rc;
+
+    if ((rc = qspi_init()) != 0)
+        return qspi_err_reason(rc);
+
+    if ((rc = qspi_read_id(&id)) != 0)
+        return qspi_err_reason(rc);
+    uart_puts("QSPI: JEDEC ID ");
+    uart_puthex(id);
+    /* Capacity code = log2(bytes) for Spansion/Micron (0x18: 16 MB) */
+    uint32_t cap = id & 0xffu;
+    if (cap >= 0x14u && cap <= 0x1Fu) {
+        uart_puts(" (");
+        uart_putdec(1u << (cap - 20u));
+        uart_puts(" MB)");
+    }
+    uart_puts(", FIFO ");
+    uart_putdec(qspi_fifo_depth());
+    uart_puts(" words\n");
+    if (id == 0 || id == 0x00ffffffu)
+        return "no flash";
+
+    led_set(LED_RX);
+    uint64_t t0 = rdcycle64();
+
+    for (off = FLASH_IMG_OFFSET, seg = 1u; ; seg++) {
+        if (off > FLASH_SIZE - IMAGE_HDR_SIZE)
+            return "no last segment (flash end)";
+        if ((bad = qspi_load_frame(off, seg, &h)) != NULL)
+            return bad;
+        total += h.size;
+        if (h.entry != IMAGE_ENTRY_CONTINUE)
+            break;
+        /* Next frame: no overflow, off + IMAGE_HDR_SIZE + size <= FLASH_SIZE */
+        off = (off + IMAGE_HDR_SIZE + h.size + IMAGE_FLASH_ALIGN - 1u) &
+              ~(IMAGE_FLASH_ALIGN - 1u);
+    }
+
+    uint32_t ms = (uint32_t)((rdcycle64() - t0) / (CPU_HZ / 1000u));
     uart_puts("QSPI: ");
-    uart_putdec(h.size);
+    uart_putdec(total);
     uart_puts(" B in ");
     uart_putdec(ms);
     uart_puts(" ms (");
-    uart_putdec(ms ? (h.size / 1024u) * 1000u / ms : 0);
-    uart_puts(" KB/s), crc ");
-    uart_puthex(h.crc_payload);
+    uart_putdec(ms ? (uint32_t)((uint64_t)total * 1000u / 1024u / ms) : 0);
+    uart_puts(" KB/s), ");
+    put_segments(seg);
     uart_puts(" OK\n");
 
     led_clr(LED_RX | LED_ACT);
@@ -319,10 +395,14 @@ static void boot_from_qspi(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Image reception; called once the magic has been seen.               */
-/* Returns only on failure (the reply has already been sent).          */
+/* Image reception; called once the magic of the first frame has been  */
+/* seen. Returns only on failure (the reply has already been sent).    */
 /* ------------------------------------------------------------------ */
-static void receive_image(void)
+
+/* Receive one frame whose magic has already been consumed. Returns 0
+ * with *h filled in after "OK" and the segment line have been sent,
+ * -1 after an error reply. */
+static int receive_frame(uint32_t seg, struct image_hdr *h)
 {
     uint8_t hdr[LOADER_HDR_SIZE];
     int c;
@@ -332,35 +412,28 @@ static void receive_image(void)
     hdr[2] = (uint8_t)(LOADER_MAGIC >> 16);
     hdr[3] = (uint8_t)(LOADER_MAGIC >> 24);
 
-    led_set(LED_RX);
-    led_clr(LED_ERR);
-
     for (uint32_t i = 4; i < LOADER_HDR_SIZE; i++) {
         c = uart_getc_timeout(LOADER_TIMEOUT);
         if (c < 0) {
             reject(rx_error_reason(c));
-            return;
+            return -1;
         }
         hdr[i] = (uint8_t)c;
     }
 
     /* The magic is always correct here, so the possible reasons are
      * hdr-crc, size, range and entry, checked in this order */
-    struct image_hdr h;
-    const char *bad = image_parse_header(hdr, &h);
+    const char *bad = image_parse_header(hdr, h);
     if (bad) {
         reject(bad);
-        return;
+        return -1;
     }
-    uint32_t load_addr = h.load_addr;
-    uint32_t size      = h.size;
-    uint32_t entry     = h.entry;
-    uint32_t crc_pl    = h.crc_payload;
 
     /* Header accepted */
     uart_putc('K');
 
-    volatile uint8_t *dst = (volatile uint8_t *)load_addr;
+    volatile uint8_t *dst = (volatile uint8_t *)h->load_addr;
+    const uint32_t size = h->size;
     uint32_t state = 0xffffffffu;
     uint32_t block = 0;
 
@@ -368,7 +441,7 @@ static void receive_image(void)
         c = uart_getc_timeout(LOADER_TIMEOUT);
         if (c < 0) {
             reject(rx_error_reason(c));
-            return;
+            return -1;
         }
         dst[n] = (uint8_t)c;
         state = crc32_step(state, (uint8_t)c);
@@ -379,16 +452,57 @@ static void receive_image(void)
         }
     }
 
-    if (~state != crc_pl) {
+    if (~state != h->crc_payload) {
         uart_puts("CRC ERR\n");
         led_set(LED_ERR);
         led_clr(LED_RX);
-        return;
+        return -1;
     }
 
-    uart_puts("OK\n");
+    uart_puts("OK\nUART: segment ");
+    uart_putdec(seg);
+    uart_puts(": ");
+    uart_puthex(h->load_addr);
+    uart_puts(" + ");
+    uart_putdec(size);
+    uart_puts(" B, crc ");
+    uart_puthex(h->crc_payload);
+    uart_puts(h->entry == IMAGE_ENTRY_CONTINUE ? ", more follow\n" : ", last\n");
+    return 0;
+}
+
+static void receive_image(void)
+{
+    struct image_hdr h;
+
+    led_set(LED_RX);
+    led_clr(LED_ERR);
+
+    for (uint32_t seg = 1u; ; seg++) {
+        if (receive_frame(seg, &h) != 0)
+            return;
+        if (h.entry != IMAGE_ENTRY_CONTINUE)
+            break;
+
+        /* The next frame must follow at once: its magic is the next
+         * four bytes, each within LOADER_TIMEOUT */
+        uint32_t window = 0;
+        for (uint32_t i = 0; i < 4u; i++) {
+            int c = uart_getc_timeout(LOADER_TIMEOUT);
+            if (c < 0) {
+                reject(rx_error_reason(c));
+                return;
+            }
+            window = (window >> 8) | ((uint32_t)c << 24);
+        }
+        if (window != LOADER_MAGIC) {
+            reject("magic");
+            return;
+        }
+    }
+
     led_clr(LED_RX | LED_ACT);
-    boot_image(entry);
+    boot_image(h.entry);
 }
 
 /* ------------------------------------------------------------------ */
