@@ -30,8 +30,20 @@
 #   rom-banner       banner, misa, DDR test PASS, prompt, ROM = tracked .mem
 #   rom-hello        uart_load.py --dry-run hello frame -> K, OK, jump, hello
 #   rom-neg          bad header CRC / range / entry, bad payload CRC, then OK
-#   rom-qspi-fallback sw[0]=1: no controller (DECERR) and erased flash ->
-#                    message, UART prompt
+#   qspi-boot        sw[0]=1: hello frame from the QSPI flash model (32-bit
+#                    transfers, SCK ratio 4) -> JEDEC ID, rate, crc OK, jump [E6.2-VS]
+#   qspi-perf        256 KB frame from the flash at pBus latency 2/8/16/32:
+#                    cycles per 32-bit word (<= 135), KB/s, 10.2 MB estimate
+#   qspi-fallback    (alias rom-qspi-fallback) no controller (1 DECERR, no
+#                    store to 0x9300xxxx), erased flash, bad magic / hdr_crc /
+#                    payload CRC, sw[0]=0 (QSPI untouched); each -> UART hello
+#   qspi-range       frame ending exactly at 0x8FFFF000 accepted, +1 B ->
+#                    range (UART and QSPI)
+# Extra (not in TESTS):
+#   test-qspi-full   FLASH_IMG (default build/flash/flash-img.bin, segmented
+#                    ~6.3 MB) from the flash to the jump + OpenSBI banner (~6 min)
+#   test-qspi-seg-end  non-last frame up to the flash end (~12 min)
+# Segmented images (E6.2b-VS): qspi-seg, qspi-seg-neg, uart-seg (in TESTS)
 #   axi-w-before-aw  ROM + hello with random jitter, mBus slave accepting W
 #                    before AW (AWREADY after the first W beat / after WLAST),
 #                    out-of-order read data, pBus AW after W
@@ -42,6 +54,10 @@
 #   plic             UART16550 RX/THRE level irq -> PLIC -> MEIP/SEIP, priority,
 #                    threshold, enable, claim/complete
 #   plic-lite        E2.3 part 1: UART-Lite pulse irq, lost pulse reproduction
+#   plic-edge        E7.1b-V: rising edge gateway of PLIC source 3 (irq_edge[3]
+#                    one-cycle pulses): free / claim..complete / two pulses /
+#                    enable 0 / priority 0 / level / sweep; probe model with
+#                    the gateway monitor (no pulse lost)
 #   mtopi            Smaia mtopi CSR: IID/priority, delegation, handler loop
 #
 # E4-VS (OpenSBI 1.4 + S-mode test payload, not part of TESTS):
@@ -176,7 +192,14 @@ UART_CYCLES ?=
 UART_KIND   ?= 16550
 UART_DIV    ?= 10
 ROM_IMG     ?= $(ROM_SRC)/bootrom.mem
-TESTS       ?= rom-banner rom-hello rom-neg rom-qspi-fallback rom-load axi-w-before-aw timer plic plic-lite mtopi
+TESTS       ?= rom-banner rom-hello rom-neg rom-load axi-w-before-aw timer plic plic-lite plic-edge mtopi \
+               qspi-boot qspi-perf qspi-fallback qspi-range qspi-seg qspi-seg-neg uart-seg
+# every test name tests/run.sh knows (test-<name> targets)
+TEST_NAMES  := $(sort $(TESTS) rom-banner rom-hello rom-neg rom-qspi-fallback rom-load axi-w-before-aw timer plic \
+               plic-lite plic-edge mtopi qspi-boot qspi-perf qspi-fallback qspi-range qspi-full \
+               qspi-seg qspi-seg-neg qspi-seg-end uart-seg)
+FLASH_IMG   ?= $(TOP_DIR)/build/flash/flash-img.bin
+FULL_MAX_CYCLES ?= 600000000
 
 SOC_VFLAGS := --cc --exe --build -j 0 -O3 --x-assign fast --x-initial fast \
               --trace-fst --top-module vexii_axi -Wno-fatal -Wno-lint -Wno-style \
@@ -243,7 +266,7 @@ rom: FORCE
 hello: FORCE
 	$(MAKE) -s -C $(ROM_SRC)/examples/hello BUILD=$(BUILD)/hello $(BUILD)/hello/hello.elf $(BUILD)/hello/hello.bin
 
-SOC_PROGS  := timer plic plic_lite mtopi
+SOC_PROGS  := timer plic plic_lite plic_edge mtopi
 SOC_PFLAGS := -march=rv32ima_zicsr_zifencei -mabi=ilp32 -nostdlib -nostartfiles -static \
               -T tests/soc.ld -Wl,--no-warn-rwx-segments
 
@@ -260,9 +283,9 @@ soc-progs: $(foreach p,$(SOC_PROGS),$(BUILD)/prog/$(p).bin)
 
 test: $(addprefix test-,$(TESTS)) test-e11
 
-$(addprefix test-,$(TESTS)): test-%: FORCE
+$(addprefix test-,$(TEST_NAMES)): test-%: FORCE
 	BUILD="$(BUILD)" MAKE="$(MAKE)" JITTER=$(JITTER) TRACE=$(TRACE) UART_CYCLES=$(UART_CYCLES) UART_KIND=$(UART_KIND) \
-	UART_DIV=$(UART_DIV) ROM_IMG="$(ROM_IMG)" tests/run.sh $*
+	UART_DIV=$(UART_DIV) ROM_IMG="$(ROM_IMG)" FLASH_IMG="$(FLASH_IMG)" FULL_MAX_CYCLES=$(FULL_MAX_CYCLES) tests/run.sh $*
 
 clean:
 	rm -rf $(BUILD)

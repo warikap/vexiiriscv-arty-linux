@@ -9,7 +9,9 @@
 # directly (no interconnect, as to the MIG) to an AXI4 BRAM controller
 # at 0x8000_0000, and m_axi_periph directly to an AXI4-Lite BRAM
 # controller at 0x0. Checks interface inference and parameters, the
-# master address spaces, then runs validate_bd_design.
+# master address spaces, then runs validate_bd_design. Finally the
+# interrupt routing checks of bd/bd.tcl (irq / irq_edge) are exercised
+# in small designs, including cases that must be rejected.
 #
 ###################################################################
 
@@ -41,7 +43,7 @@ set cpu [create_bd_cell -type ip -vlnv $vlnv cpu]
 
 set zero [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 irq_zero]
 set_property -dict [list CONFIG.CONST_VAL 0 CONFIG.CONST_WIDTH 31] $zero
-connect_bd_net [get_bd_pins irq_zero/dout] [get_bd_pins cpu/irq]
+connect_bd_net [get_bd_pins irq_zero/dout] [get_bd_pins cpu/irq] [get_bd_pins cpu/irq_edge]
 
 #------------------------------------------------------------------
 # BRAM stubs, direct connections
@@ -84,8 +86,11 @@ foreach {pin type} {aclk clk aresetn rst irq intr} {
 }
 set irq [get_bd_pins cpu/irq]
 puts "CHECK: irq LEFT=[get_property LEFT $irq] RIGHT=[get_property RIGHT $irq]"
-# level gateways only in the VexiiRiscv PLIC, see package_ip.tcl
+# level sources on irq, rising edge sources on irq_edge, see package_ip.tcl
 expect_eq "irq SENSITIVITY" [get_property CONFIG.SENSITIVITY $irq] LEVEL_HIGH
+expect_eq "pin irq_edge TYPE" [get_property TYPE [get_bd_pins cpu/irq_edge]] intr
+expect_eq "irq_edge SENSITIVITY" [get_property CONFIG.SENSITIVITY [get_bd_pins cpu/irq_edge]] EDGE_RISING
+expect_eq "PLIC_EDGE_SOURCES" [get_property CONFIG.PLIC_EDGE_SOURCES [get_bd_cells cpu]] 3
 
 #------------------------------------------------------------------
 # Addressing: RAM @0x8000_0000 via m_axi_mem, ROM @0x0 via m_axi_periph
@@ -106,5 +111,54 @@ foreach as {m_axi_mem m_axi_periph} {
 
 validate_bd_design
 puts "CHECK: validate_bd_design OK"
+
+#------------------------------------------------------------------
+# bd/bd.tcl: interrupt routing cases. One source (a block design port of
+# type intr with the given SENSITIVITY) on bit <bit> of irq or irq_edge
+# through an xlconcat {zeros, source, zeros}; validate_bd_design must pass
+# (expect ok) or fail (expect error; the hook ERROR then appears in the
+# log, which is expected) with PLIC_EDGE_SOURCES = 3.
+#------------------------------------------------------------------
+proc irq_case {name port bit sens expect} {
+    create_bd_design $name
+    set cpu [create_bd_cell -type ip -vlnv user.org:user:vexii_axi:1.0 cpu]
+    set clk  [create_bd_port -dir I -type clk -freq_hz 81250000 clk]
+    set rstn [create_bd_port -dir I -type rst rstn]
+    set_property CONFIG.POLARITY ACTIVE_LOW $rstn
+    connect_bd_net $clk  [get_bd_pins cpu/aclk]
+    connect_bd_net $rstn [get_bd_pins cpu/aresetn]
+    set src [create_bd_port -dir I -type intr src]
+    set_property CONFIG.SENSITIVITY $sens $src
+    set cat [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat:2.1 cat]
+    set_property -dict [list CONFIG.NUM_PORTS 3 CONFIG.IN0_WIDTH [expr {$bit - 1}] \
+        CONFIG.IN1_WIDTH 1 CONFIG.IN2_WIDTH [expr {31 - $bit}]] $cat
+    set z0 [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 z0]
+    set_property -dict [list CONFIG.CONST_VAL 0 CONFIG.CONST_WIDTH [expr {$bit - 1}]] $z0
+    set z2 [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 z2]
+    set_property -dict [list CONFIG.CONST_VAL 0 CONFIG.CONST_WIDTH [expr {31 - $bit}]] $z2
+    set zo [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 zo]
+    set_property -dict [list CONFIG.CONST_VAL 0 CONFIG.CONST_WIDTH 31] $zo
+    connect_bd_net [get_bd_pins z0/dout] [get_bd_pins cat/In0]
+    connect_bd_net $src [get_bd_pins cat/In1]
+    connect_bd_net [get_bd_pins z2/dout] [get_bd_pins cat/In2]
+    set other [expr {$port eq "irq" ? "irq_edge" : "irq"}]
+    connect_bd_net [get_bd_pins cat/dout] [get_bd_pins cpu/$port]
+    connect_bd_net [get_bd_pins zo/dout] [get_bd_pins cpu/$other]
+    set rc [catch {validate_bd_design} err]
+    if {$expect eq "ok"} {
+        if {$rc} { error "irq case $name: validation failed: $err" }
+        puts "CHECK: irq case $name ($sens on $port\[$bit\]): validated"
+    } else {
+        if {!$rc} { error "irq case $name ($sens on $port\[$bit\]): validation passed, expected an error" }
+        puts "CHECK: irq case $name ($sens on $port\[$bit\]): rejected as expected"
+    }
+    close_bd_design [current_bd_design]
+}
+irq_case case_edge_ok   irq_edge 3 EDGE_RISING ok
+irq_case case_level_ok  irq      2 LEVEL_HIGH  ok
+irq_case case_edge_irq  irq      3 EDGE_RISING error
+irq_case case_level_3   irq      3 LEVEL_HIGH  error
+irq_case case_edge_2    irq_edge 2 EDGE_RISING error
+irq_case case_level_on_edge irq_edge 3 LEVEL_HIGH error
 
 close_project

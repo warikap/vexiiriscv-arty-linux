@@ -1,0 +1,103 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Bring up the network without delaying the login prompt:
+#   - lo: 127.0.0.1/8 (synchronous, instant);
+#   - eth0 (AXI Ethernet Lite): "ip link set up" (opens the MAC and starts
+#     the PHY, about 0.7 s) and the DHCP client both run in one background
+#     job, so neither a slow PHY start nor a missing cable or DHCP server
+#     ever blocks rcS.
+# udhcpc keeps retrying (3 discovers 3 s apart, then a 10 s pause) until a
+# lease is obtained, so plugging the cable in later is enough. Its
+# messages go to /var/log/udhcpc.eth0.log (tmpfs, /var/log ->
+# volatile/log, created by rcS.d/S01arty-volatile), not to the console
+# (they would garble the login prompt). If the log cannot be opened,
+# udhcpc is started anyway with its output discarded. The lease is
+# applied by /usr/share/udhcpc/default.script (package busybox-udhcpc).
+#
+# Static address instead of DHCP: put "ETH0_STATIC=<addr>/<prefix>" and
+# optionally "ETH0_GW=<router>" into /etc/default/arty-network.
+
+IFACE=eth0
+PIDFILE=/var/run/udhcpc.$IFACE.pid
+LOG=/var/log/udhcpc.$IFACE.log
+ETH0_STATIC=
+ETH0_GW=
+[ -r /etc/default/arty-network ] && . /etc/default/arty-network
+
+# Background job: link up, then a static address or udhcpc (exec, so the
+# job's PID becomes the udhcpc PID)
+bring_up() {
+	ip link set $IFACE up
+	if [ -n "$ETH0_STATIC" ]; then
+		ip addr replace "$ETH0_STATIC" dev $IFACE
+		[ -n "$ETH0_GW" ] && ip route replace default via "$ETH0_GW" dev $IFACE
+		return 0
+	fi
+	# -f: stay in the foreground of this job (a plain -b would only fork
+	# after the first unsuccessful round, about 9 s without a cable)
+	exec udhcpc -f -i $IFACE -p $PIDFILE -t 3 -T 3 -A 10 \
+		-x hostname:$(hostname)
+}
+
+start() {
+	ip link set lo up
+	ip addr replace 127.0.0.1/8 dev lo 2>/dev/null
+
+	if [ ! -e /sys/class/net/$IFACE ]; then
+		echo "arty-network: no $IFACE, skipped"
+		return 0
+	fi
+
+	if [ -n "$ETH0_STATIC" ]; then
+		bring_up < /dev/null > /dev/null 2>&1 &
+		echo "arty-network: $IFACE $ETH0_STATIC (link up in the background)"
+		return 0
+	fi
+
+	if [ -r $PIDFILE ] && kill -0 $(cat $PIDFILE) 2>/dev/null; then
+		echo "arty-network: $IFACE DHCP already running (pid $(cat $PIDFILE))"
+		return 0
+	fi
+
+	# Test the log in this shell: a failed redirection on the background
+	# job would silently skip udhcpc (D-E7.3-2). "true", not ":": a failed
+	# redirection of a special builtin would end this script.
+	log=$LOG
+	if ! true 2>/dev/null >> "$log"; then
+		echo "arty-network: cannot open $log, udhcpc output discarded"
+		log=/dev/null
+	fi
+	bring_up < /dev/null >> "$log" 2>&1 &
+	pid=$!
+	if kill -0 $pid 2>/dev/null; then
+		echo $pid > $PIDFILE 2>/dev/null
+		echo "arty-network: $IFACE DHCP started in the background (pid $pid, log: $log)"
+	else
+		echo "arty-network: $IFACE DHCP FAILED to start (see $log)"
+		return 1
+	fi
+}
+
+stop() {
+	if [ -r $PIDFILE ]; then
+		pid=$(cat $PIDFILE)
+		kill $pid 2>/dev/null
+		# Up to 1 s for udhcpc to exit, so it cannot remove the PID
+		# file of the next instance on "restart"
+		n=10
+		while [ $n -gt 0 ] && kill -0 $pid 2>/dev/null; do
+			usleep 100000
+			n=$((n - 1))
+		done
+	fi
+	rm -f $PIDFILE
+	[ -e /sys/class/net/$IFACE ] && ip link set $IFACE down
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart) stop; start ;;
+*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+exit 0

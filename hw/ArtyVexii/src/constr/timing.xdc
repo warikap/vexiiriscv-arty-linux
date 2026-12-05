@@ -11,10 +11,11 @@
 ## The CPU/peripheral reset follows ui_clk_sync_rst and init_calib_complete
 ## (proc_sys_reset on ui_clk).
 ##
-## Quad SPI flash constraints (PG153, STARTUPE2) live in qspi.xdc, which is not
-## part of the project yet (enabled in E6.1). When it is added, it must be read
-## before this file, so that its generated clock qspi_sck is covered by the
-## CLK100MHZ clock group below.
+## Quad SPI flash constraints (PG153, STARTUPE2) live in qspi.xdc, the
+## Ethernet (MII, eth_ref_clk) constraints in eth.xdc; both are read before
+## this file, so that their generated clocks qspi_sck and eth_ref_clk are
+## covered by the CLK100MHZ clock group below. The MII clocks eth_rx_clk and
+## eth_tx_clk (from the PHY) are asynchronous to everything (eth.xdc).
 
 ## Board-level asynchronous I/O: no timing relation to any internal clock.
 ##   ck_rst      - reset button, MIG sys_rst (synchronised inside the MIG)
@@ -31,7 +32,7 @@ set_false_path -to   [get_ports {led[*] uart_rxd_out qspi_dq[2] qspi_dq[3]}]
 ## timed against each other (TIMING-6 / TIMING-56 otherwise). The clk_wiz
 ## clock is named after the port; the generated clocks of sys_clk_pin carry
 ## the suffix _1. Read last, so that all generated clocks of the clk_wiz tree
-## (MIG clocks, ui_clk, later qspi_sck) are part of the CLK100MHZ group.
+## (MIG clocks, ui_clk, qspi_sck, eth_ref_clk) are part of the CLK100MHZ group.
 set_clock_groups -name clk100_duplicates -physically_exclusive \
     -group [get_clocks -include_generated_clocks sys_clk_pin] \
     -group [get_clocks -include_generated_clocks CLK100MHZ]

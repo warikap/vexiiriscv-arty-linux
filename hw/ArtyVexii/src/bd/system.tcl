@@ -133,6 +133,8 @@ xilinx.com:ip:axi_gpio:*\
 xilinx.com:ip:xlconcat:*\
 xilinx.com:ip:xlconstant:*\
 xilinx.com:ip:axi_uart16550:*\
+xilinx.com:ip:axi_quad_spi:*\
+xilinx.com:ip:axi_ethernetlite:*\
 "
 
    set list_ips_missing ""
@@ -381,6 +383,10 @@ proc create_root_design { parentCell } {
    CONFIG.READ_WRITE_MODE {READ_WRITE} \
    ] $rom
 
+  set MII [ create_bd_intf_port -mode Master -vlnv xilinx.com:interface:mii_rtl:1.0 MII ]
+
+  set MDIO [ create_bd_intf_port -mode Master -vlnv xilinx.com:interface:mdio_rtl:1.0 MDIO ]
+
 
   # Create ports
   set CLK100MHZ [ create_bd_port -dir I -type clk -freq_hz 100000000 CLK100MHZ ]
@@ -394,14 +400,26 @@ proc create_root_design { parentCell } {
   set sw [ create_bd_port -dir I -from 3 -to 0 sw ]
   set init_calib_complete [ create_bd_port -dir O init_calib_complete ]
   set ui_clk [ create_bd_port -dir O -type clk ui_clk ]
+  set qspi_io0_o [ create_bd_port -dir O qspi_io0_o ]
+  set qspi_io0_t [ create_bd_port -dir O qspi_io0_t ]
+  set qspi_io1_o [ create_bd_port -dir O qspi_io1_o ]
+  set qspi_io1_t [ create_bd_port -dir O qspi_io1_t ]
+  set qspi_ss_t [ create_bd_port -dir O qspi_ss_t ]
+  set qspi_ss_o [ create_bd_port -dir O -from 0 -to 0 qspi_ss_o ]
+  set qspi_io0_i [ create_bd_port -dir I qspi_io0_i ]
+  set qspi_io1_i [ create_bd_port -dir I qspi_io1_i ]
+  set qspi_ss_i [ create_bd_port -dir I qspi_ss_i ]
+  set eth_ref_clk_25 [ create_bd_port -dir O -type clk eth_ref_clk_25 ]
 
   # Create instance: clk_wiz_0, and set properties
   set clk_wiz_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz clk_wiz_0 ]
   set_property -dict [list \
     CONFIG.CLKOUT1_REQUESTED_OUT_FREQ {200.000} \
     CONFIG.CLKOUT1_USED {true} \
-    CONFIG.CLKOUT2_USED {false} \
+    CONFIG.CLKOUT2_REQUESTED_OUT_FREQ {25.000} \
+    CONFIG.CLKOUT2_USED {true} \
     CONFIG.CLK_OUT1_PORT {clk_200} \
+    CONFIG.CLK_OUT2_PORT {clk_25} \
     CONFIG.PRIM_IN_FREQ {100.000} \
     CONFIG.PRIM_SOURCE {Single_ended_clock_capable_pin} \
     CONFIG.USE_LOCKED {true} \
@@ -444,7 +462,7 @@ proc create_root_design { parentCell } {
   set periph_xbar [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_crossbar periph_xbar ]
   set_property -dict [list \
     CONFIG.DATA_WIDTH {32} \
-    CONFIG.NUM_MI {3} \
+    CONFIG.NUM_MI {5} \
     CONFIG.NUM_SI {1} \
     CONFIG.PROTOCOL {AXI4LITE} \
   ] $periph_xbar
@@ -497,11 +515,67 @@ proc create_root_design { parentCell } {
   ] $uart_0
 
 
+  # Create instance: qspi_0, and set properties
+  set qspi_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_quad_spi qspi_0 ]
+  set_property -dict [list \
+    CONFIG.Async_Clk {0} \
+    CONFIG.C_FIFO_DEPTH {256} \
+    CONFIG.C_NUM_TRANSFER_BITS {32} \
+    CONFIG.C_SCK_RATIO {4} \
+    CONFIG.C_SPI_MODE {0} \
+    CONFIG.C_TYPE_OF_AXI4_INTERFACE {0} \
+    CONFIG.C_USE_STARTUP {1} \
+    CONFIG.C_XIP_MODE {0} \
+  ] $qspi_0
+
+
+  # Create instance: eth_0, and set properties
+  set eth_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_ethernetlite eth_0 ]
+  set_property -dict [list \
+    CONFIG.C_INCLUDE_GLOBAL_BUFFERS {1} \
+    CONFIG.C_INCLUDE_INTERNAL_LOOPBACK {0} \
+    CONFIG.C_INCLUDE_MDIO {1} \
+    CONFIG.C_RX_PING_PONG {1} \
+    CONFIG.C_S_AXI_PROTOCOL {AXI4LITE} \
+    CONFIG.C_TX_PING_PONG {1} \
+  ] $eth_0
+
+
+  # Create instance: irq_edge_zero_lo, and set properties
+  set irq_edge_zero_lo [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant irq_edge_zero_lo ]
+  set_property -dict [list \
+    CONFIG.CONST_VAL {0} \
+    CONFIG.CONST_WIDTH {2} \
+  ] $irq_edge_zero_lo
+
+
+  # Create instance: irq_edge_zero_hi, and set properties
+  set irq_edge_zero_hi [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant irq_edge_zero_hi ]
+  set_property -dict [list \
+    CONFIG.CONST_VAL {0} \
+    CONFIG.CONST_WIDTH {28} \
+  ] $irq_edge_zero_hi
+
+
+  # Create instance: irq_edge_concat, and set properties
+  set irq_edge_concat [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat irq_edge_concat ]
+  set_property -dict [list \
+    CONFIG.IN0_WIDTH {2} \
+    CONFIG.IN1_WIDTH {1} \
+    CONFIG.IN2_WIDTH {28} \
+    CONFIG.NUM_PORTS {3} \
+  ] $irq_edge_concat
+
+
   # Create interface connections
+  connect_bd_intf_net -intf_net eth_0_MDIO [get_bd_intf_pins eth_0/MDIO] [get_bd_intf_ports MDIO]
+  connect_bd_intf_net -intf_net eth_0_MII [get_bd_intf_pins eth_0/MII] [get_bd_intf_ports MII]
   connect_bd_intf_net -intf_net mig_7series_0_DDR3 [get_bd_intf_ports DDR3] [get_bd_intf_pins mig_7series_0/DDR3]
   connect_bd_intf_net -intf_net periph_xbar_M00_AXI [get_bd_intf_pins periph_xbar/M00_AXI] [get_bd_intf_pins rom_ctrl/S_AXI]
   connect_bd_intf_net -intf_net periph_xbar_M01_AXI [get_bd_intf_pins periph_xbar/M01_AXI] [get_bd_intf_pins uart_0/S_AXI]
   connect_bd_intf_net -intf_net periph_xbar_M02_AXI [get_bd_intf_pins periph_xbar/M02_AXI] [get_bd_intf_pins gpio_0/S_AXI]
+  connect_bd_intf_net -intf_net periph_xbar_M03_AXI [get_bd_intf_pins periph_xbar/M03_AXI] [get_bd_intf_pins qspi_0/AXI_LITE]
+  connect_bd_intf_net -intf_net periph_xbar_M04_AXI [get_bd_intf_pins periph_xbar/M04_AXI] [get_bd_intf_pins eth_0/S_AXI]
   connect_bd_intf_net -intf_net rom_ctrl_BRAM_PORTA [get_bd_intf_pins rom_ctrl/BRAM_PORTA] [get_bd_intf_ports rom]
   connect_bd_intf_net -intf_net vexii_0_m_axi_mem [get_bd_intf_pins vexii_0/m_axi_mem] [get_bd_intf_pins mig_7series_0/S_AXI]
   connect_bd_intf_net -intf_net vexii_0_m_axi_periph [get_bd_intf_pins vexii_0/m_axi_periph] [get_bd_intf_pins periph_xbar/S00_AXI]
@@ -513,14 +587,24 @@ proc create_root_design { parentCell } {
   [get_bd_pins mig_7series_0/sys_rst]
   connect_bd_net -net ck_rst_1  [get_bd_ports ck_rst] \
   [get_bd_pins and_sys_rst/Op1]
+  connect_bd_net -net clk_wiz_0_clk_25  [get_bd_pins clk_wiz_0/clk_25] \
+  [get_bd_ports eth_ref_clk_25]
   connect_bd_net -net clk_wiz_0_clk_200  [get_bd_pins clk_wiz_0/clk_200] \
   [get_bd_pins mig_7series_0/sys_clk_i]
   connect_bd_net -net clk_wiz_0_locked  [get_bd_pins clk_wiz_0/locked] \
   [get_bd_pins and_sys_rst/Op2]
+  connect_bd_net -net eth_0_ip2intc_irpt  [get_bd_pins eth_0/ip2intc_irpt] \
+  [get_bd_pins irq_edge_concat/In1]
   connect_bd_net -net gpio_0_gpio2_io_o  [get_bd_pins gpio_0/gpio2_io_o] \
   [get_bd_ports gpio_led]
   connect_bd_net -net irq_concat_dout  [get_bd_pins irq_concat/dout] \
   [get_bd_pins vexii_0/irq]
+  connect_bd_net -net irq_edge_concat_dout  [get_bd_pins irq_edge_concat/dout] \
+  [get_bd_pins vexii_0/irq_edge]
+  connect_bd_net -net irq_edge_zero_hi_dout  [get_bd_pins irq_edge_zero_hi/dout] \
+  [get_bd_pins irq_edge_concat/In2]
+  connect_bd_net -net irq_edge_zero_lo_dout  [get_bd_pins irq_edge_zero_lo/dout] \
+  [get_bd_pins irq_edge_concat/In0]
   connect_bd_net -net irq_zero_dout  [get_bd_pins irq_zero/dout] \
   [get_bd_pins irq_concat/In1]
   connect_bd_net -net mig_7series_0_init_calib_complete  [get_bd_pins mig_7series_0/init_calib_complete] \
@@ -533,16 +617,39 @@ proc create_root_design { parentCell } {
   [get_bd_pins rom_ctrl/s_axi_aclk] \
   [get_bd_pins gpio_0/s_axi_aclk] \
   [get_bd_pins uart_0/s_axi_aclk] \
-  [get_bd_ports ui_clk]
+  [get_bd_ports ui_clk] \
+  [get_bd_pins qspi_0/s_axi_aclk] \
+  [get_bd_pins qspi_0/ext_spi_clk] \
+  [get_bd_pins eth_0/s_axi_aclk]
   connect_bd_net -net mig_7series_0_ui_clk_sync_rst  [get_bd_pins mig_7series_0/ui_clk_sync_rst] \
   [get_bd_pins rst_ui/ext_reset_in]
+  connect_bd_net -net qspi_0_io0_o  [get_bd_pins qspi_0/io0_o] \
+  [get_bd_ports qspi_io0_o]
+  connect_bd_net -net qspi_0_io0_t  [get_bd_pins qspi_0/io0_t] \
+  [get_bd_ports qspi_io0_t]
+  connect_bd_net -net qspi_0_io1_o  [get_bd_pins qspi_0/io1_o] \
+  [get_bd_ports qspi_io1_o]
+  connect_bd_net -net qspi_0_io1_t  [get_bd_pins qspi_0/io1_t] \
+  [get_bd_ports qspi_io1_t]
+  connect_bd_net -net qspi_0_ss_o  [get_bd_pins qspi_0/ss_o] \
+  [get_bd_ports qspi_ss_o]
+  connect_bd_net -net qspi_0_ss_t  [get_bd_pins qspi_0/ss_t] \
+  [get_bd_ports qspi_ss_t]
+  connect_bd_net -net qspi_io0_i_1  [get_bd_ports qspi_io0_i] \
+  [get_bd_pins qspi_0/io0_i]
+  connect_bd_net -net qspi_io1_i_1  [get_bd_ports qspi_io1_i] \
+  [get_bd_pins qspi_0/io1_i]
+  connect_bd_net -net qspi_ss_i_1  [get_bd_ports qspi_ss_i] \
+  [get_bd_pins qspi_0/ss_i]
   connect_bd_net -net rst_ui_peripheral_aresetn  [get_bd_pins rst_ui/peripheral_aresetn] \
   [get_bd_pins mig_7series_0/aresetn] \
   [get_bd_pins vexii_0/aresetn] \
   [get_bd_pins periph_xbar/aresetn] \
   [get_bd_pins rom_ctrl/s_axi_aresetn] \
   [get_bd_pins gpio_0/s_axi_aresetn] \
-  [get_bd_pins uart_0/s_axi_aresetn]
+  [get_bd_pins uart_0/s_axi_aresetn] \
+  [get_bd_pins qspi_0/s_axi_aresetn] \
+  [get_bd_pins eth_0/s_axi_aresetn]
   connect_bd_net -net sw_1  [get_bd_ports sw] \
   [get_bd_pins gpio_0/gpio_io_i]
   connect_bd_net -net uart_0_ip2intc_irpt  [get_bd_pins uart_0/ip2intc_irpt] \
@@ -554,7 +661,9 @@ proc create_root_design { parentCell } {
 
   # Create address segments
   assign_bd_address -offset 0x80000000 -range 0x10000000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_mem] [get_bd_addr_segs mig_7series_0/memmap/memaddr] -force
+  assign_bd_address -offset 0x95000000 -range 0x00010000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs eth_0/S_AXI/Reg] -force
   assign_bd_address -offset 0x94000000 -range 0x00010000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs gpio_0/S_AXI/Reg] -force
+  assign_bd_address -offset 0x93000000 -range 0x00010000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs qspi_0/AXI_LITE/Reg] -force
   assign_bd_address -offset 0x00000000 -range 0x00008000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs rom_ctrl/S_AXI/Mem0] -force
   assign_bd_address -offset 0x92000000 -range 0x00010000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs uart_0/S_AXI/Reg] -force
 

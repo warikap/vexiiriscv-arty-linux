@@ -2,14 +2,18 @@
 SUMMARY = "Minimal initramfs for VexiiRiscv on the Arty A7-35"
 DESCRIPTION = "BusyBox (init, mdev, getty/login, shell) and base-files, \
 bundled into the linux-yocto kernel as its initramfs. Root logs in \
-without a password on the UART16550 console ttyS0."
+without a password on the UART16550 console ttyS0; eth0 is configured \
+by DHCP in the background."
 LICENSE = "MIT"
 
 # Explicit list instead of packagegroup-core-boot, which pulls in
 # VIRTUAL-RUNTIME_dev_manager (eudev + kmod + openssl unless overridden):
 # BusyBox (shell, init, getty/login, mdev) with its inittab, base-files,
-# base-passwd and netbase
-PACKAGE_INSTALL = "base-files base-passwd netbase busybox busybox-mdev busybox-inittab ${ROOTFS_BOOTSTRAP_INSTALL}"
+# base-passwd and netbase; busybox-udhcpc (DHCP lease script) and
+# arty-network (lo + eth0 with udhcpc in the background, rcS.d/S40);
+# arty-volatile (rcS.d/S01: /var/volatile/{log,tmp} and /run/lock on the
+# tmpfs mounts, in place of initscripts' populate-volatile.sh)
+PACKAGE_INSTALL = "base-files base-passwd netbase busybox busybox-mdev busybox-inittab busybox-udhcpc arty-volatile arty-network ${ROOTFS_BOOTSTRAP_INSTALL}"
 
 # Only the features requested in arty-vexii.yml (empty-root-password ...).
 # bitbake.conf adds EXTRA_IMAGE_FEATURES with "+=" before the recipe is
@@ -17,7 +21,8 @@ PACKAGE_INSTALL = "base-files base-passwd netbase busybox busybox-mdev busybox-i
 # zap_empty_root_password locks root ("root:*" in /etc/passwd).
 IMAGE_FEATURES = "${EXTRA_IMAGE_FEATURES}"
 IMAGE_LINGUAS = ""
-# Keep busybox' recommended extras (syslog, udhcpc) out of the image
+# Keep busybox' recommended extras (syslog, ...) out of the image;
+# busybox-udhcpc is listed explicitly above
 NO_RECOMMENDATIONS = "1"
 
 # The initramfs is bundled into the kernel: no kernel inside it

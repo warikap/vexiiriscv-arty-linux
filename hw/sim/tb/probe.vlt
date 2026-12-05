@@ -21,3 +21,7 @@ public_flat_rd -module "VexiiRiscv" -var "CsrAccessPlugin_logic_fsm_stateReg"
 public_flat_rd -module "VexiiRiscv" -var "CsrAccessPlugin_logic_fsm_interface_read"
 public_flat_rd -module "VexiiRiscv" -var "CsrAccessPlugin_logic_fsm_readLogic_csrValue"
 public_flat_rd -module "VexiiRiscv" -var "REG_CSR_4016"
+// E7.1b-V: PLIC source 3 rising edge gateway (TilelinkPlicEdge gateway index 2)
+public_flat_rd -module "TilelinkPlicEdge" -var "gateways_2_ip"
+public_flat_rd -module "TilelinkPlicEdge" -var "gateways_2_waitCompletion"
+public_flat_rd -module "TilelinkPlicEdge" -var "gateways_2_pending"

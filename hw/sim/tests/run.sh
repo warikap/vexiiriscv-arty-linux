@@ -12,8 +12,33 @@
 #                     DDR content at the first instruction fetch from DDR
 #   rom-neg           bad header CRC, range, entry (rest of the frame keeps
 #                     coming), bad payload CRC, then a good frame -> hello
-#   rom-qspi-fallback sw[0]=1: (a) no QSPI controller (DECERR -> guarded load
-#                     fault) and (b) erased flash -> message, UART prompt
+#   qspi-boot         sw[0]=1, hello frame in the flash at 0x400000: JEDEC ID,
+#                     FIFO depth, time and rate, crc OK, DDR content, jump,
+#                     Hello from DDR, no UART RX                    [E6.2-VS]
+#   qspi-perf         256 KB frame from the flash at pBus latency 2/8/16/32:
+#                     cycles per 32-bit word (<= 135), KB/s, 10.2 MB estimate
+#                     (QSPI_PERF_L="..." latencies, QSPI_PERF_MAX_L: the bound
+#                     is checked only up to this L, default 16: L = 32 is
+#                     CPU bound, deviation O1 accepted in E6.2-VS)
+#   qspi-fallback     (alias rom-qspi-fallback) sw[0]=1 with no controller
+#                     (1 DECERR, no store to 0x9300xxxx), erased flash, bad
+#                     magic, bad hdr_crc, bad payload CRC; sw[0]=0 (QSPI window
+#                     untouched); each followed by a UART hello load
+#   qspi-range        frame ending exactly at 0x8FFFF000 accepted, 1 byte
+#                     longer -> range; over the UART and from the flash
+#   qspi-full         (not in TESTS, ~6 min) build/flash/flash-img.bin (all
+#                     frames parsed and checked in DDR) from the flash to the
+#                     jump and the OpenSBI banner (FLASH_IMG, FULL_MAX_CYCLES)
+# Segmented images (E6.2b-VS, ROM src-f078d58c and later):
+#   qspi-seg          3 frames from the flash (odd sizes, padding, unaligned
+#                     load, entry in the last frame): per-frame lines, total,
+#                     DDR per segment, padding not written, one jump
+#   qspi-seg-neg      frame 2 erased / bad hdr_crc / bad crc / range / magic /
+#                     size beyond the flash end -> reason, UART hello
+#   qspi-seg-end      (not in TESTS, ~12 min) non-last frame up to the flash
+#                     end -> 'no last segment (flash end)', UART hello
+#   uart-seg          2 frames over the UART (K/OK/segment line x2), and
+#                     'E magic' for a bad frame after a non-last frame
 #   axi-w-before-aw   rom + hello with random AXI jitter on both buses and a
 #                     slave that accepts W before AW: mBus AWREADY only after
 #                     the first W beat (mode 1) or after WLAST (mode 2), pBus
@@ -25,6 +50,9 @@
 #   plic              PLIC + UART16550 level irq (tests/plic/plic.S)
 #   plic-lite         part 1: PLIC + UART-Lite pulse irq, reproduces the lost
 #                     pulse during claim..complete (tests/plic_lite/plic_lite.S)
+#   plic-edge         PLIC rising edge gateway of source 3 (irq_edge[3] pulses,
+#                     tests/plic_edge/plic_edge.S) on the probe model with the
+#                     gateway monitor: no lost edge, coverage of the windows [E7.1b-V]
 #   mtopi             Smaia mtopi CSR: IID/priority, delegation, OpenSBI-style
 #                     handler loop (tests/mtopi/mtopi.S)              [E4-VS]
 #   opensbi           OpenSBI 1.4 fw_payload (simulation variant, make
@@ -61,6 +89,9 @@ else
     UART_CHAR=$((16 * UART_DIV * 10)); UART_TX=(); UART_RX=()   # rate from the programmed divisor (8N1)
 fi
 ROM=${ROM_IMG:-$TOP/hw/bootrom/bootrom.mem}
+# QSPI model as in the block design: C_NUM_TRANSFER_BITS = 32, SCK = clock / 4
+# (8 x 4 = 32 cycles per byte), STARTUPE2 swallowing the first 3 SCK cycles
+QSPI_ARGS=(+qspi_bits=32 +qspi_byte_cycles=32 +qspi_startup_lost=3)
 CPU_HZ=81250000
 UART=("${UART_SEL[@]}" "${UART_RX[@]}" "${UART_TX[@]}")
 LOGS=$BUILD/logs
@@ -116,6 +147,66 @@ common_checks() {   # $1 = log
     has "$1" "AXI protocol violations by the masters: 0" && pass "no AXI protocol violations (VALID/payload hold, W count, AxSIZE/BURST, 4 KB, ID, constants)" ||
         { fail "AXI protocol violations"; grep -a "VIOLATION" "$1" | head -5; }
     has "$1" "TRAP" && fail "TRAP in the console" || true
+}
+
+# qspi_checks <log> <verbose 0|1> [label]: QSPI model without warnings,
+# overruns, empty DRR reads or garbled commands; SS0 released at the end
+qspi_checks() {
+    local l=$1 pre=${3:-}
+    grep -aq "QSPI: bytes=.*unknown 0).*warnings=0 (model) + 0 (flash)" "$l" &&
+        pass "${pre}QSPI model: no warnings, no unknown flash command" || { fail "${pre}QSPI model warnings"; grep -a "WARNING" "$l" | head -5; }
+    grep -aq "garbled commands=0, rx_overruns=0 tx_drops=0 drr_empty_reads=0, SS0 at the end=released" "$l" &&
+        pass "${pre}QSPI: no garbled command, no FIFO overrun/drop, no empty DRR read, SS0 released" ||
+        fail "${pre}QSPI: $(grep -a 'garbled commands' "$l" | sed 's/^.*QSPI: //')"
+    if [ "${2:-0}" = 1 ]; then
+        grep -a "QSPI window\|QSPI: bytes=\|QSPI: SS0\|QSPI READ data phase" "$l" | sed 's/^.*: \(QSPI\)/INFO:   \1/'
+    fi
+}
+
+hx() { printf 0x%08x "$1"; }
+crc_of() { python3 -c 'import sys,zlib; print("0x%08x" % zlib.crc32(open(sys.argv[1],"rb").read()))' "$1"; }
+
+# seg_frames: frames s1, s2 (non-last) and hello (last) of the segment tests,
+# the 3-frame flash image and the check_mem list (E6.2b-VS)
+seg_frames() {
+    python3 - "$FRAMES" <<'PY'
+import random, sys
+r = random.Random(17)
+open(sys.argv[1] + "/s1.payload", "wb").write(r.randbytes(1001))
+open(sys.argv[1] + "/s2.payload", "wb").write(r.randbytes(2050))
+open(sys.argv[1] + "/guard3.bin", "wb").write(b"\xcc" * 3)
+PY
+    python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/s1.frm" --payload "$FRAMES/s1.payload" --addr 0x80100000 --entry 0xffffffff
+    python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/s2.frm" --payload "$FRAMES/s2.payload" --addr 0x80200003 --entry 0xffffffff
+    python3 "$SIM_DIR/scripts/mkframe.py" --cat --align 4 "$FRAMES/seg_123.flash" "$FRAMES/s1.frm" "$FRAMES/s2.frm" "$FRAMES/hello.frm"
+    S2_OFF=$((0x400000 + (24 + 1001 + 3) / 4 * 4))
+    S3_OFF=$((S2_OFF + (24 + 2050 + 3) / 4 * 4))
+    info "flash: s1 @0x400000 (1025 B + 3 pad), s2 @$(hx $S2_OFF) (2074 B + 2 pad), hello @$(hx $S3_OFF); image $(stat -c %s "$FRAMES/seg_123.flash") B"
+    # the 3 bytes after s1, the 3 bytes before and after s2 keep the DDR model fill 0xCC
+    SEG_CHK=(+check_mem=0x80100000:"$FRAMES/s1.payload" +check_mem=0x80200003:"$FRAMES/s2.payload"
+             +check_mem=0x80000000:"$FRAMES/hello.payload" +check_mem=0x801003e9:"$FRAMES/guard3.bin"
+             +check_mem=0x80200000:"$FRAMES/guard3.bin" +check_mem=0x80200805:"$FRAMES/guard3.bin")
+    SEG_UART_HELLO=(+rx="$FRAMES/hello.frm" +rx_proto +expect="Waiting for image" +expect="K" +expect="OK"
+        +expect="UART: segment 1: 0x80000000 + 773 B, crc $(crc_of "$FRAMES/hello.payload"), last"
+        +expect="Jumping to 0x80000000" +expect="Hello from DDR" +check_mem=0x80000000:"$FRAMES/hello.payload"
+        +check_mem=0x80100000:"$FRAMES/s1.payload" +fail_on=TRAP +fail_on="E " +max_cycles=$MAXC_ROM +post_cycles=2000)
+}
+
+seg_mem_checks() {
+    has "$1" "check_mem: DDR model holds the image (all 6 regions)" &&
+        pass "DDR: every segment equals its payload; padding not written (3 B after s1, 3 B before/after s2 still 0xCC)" ||
+        { fail "DDR content"; grep -a "check_mem" "$1" | sed 's/^/  /'; }
+}
+
+# seg_uart_hello_checks <name> <failure line>: QSPI failed after segment 1,
+# UART hello loaded, DDR (segment 1 from the flash + hello), one jump
+seg_uart_hello_checks() {
+    has "$LOG" "RESULT: PASS" && pass "[$1] segment 1 OK, '$2', UART: K, OK, segment line, Jumping, Hello from DDR" ||
+        fail "[$1] $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+    has "$LOG" "check_mem: DDR model holds the image (all 2 regions)" && pass "[$1] DDR: hello (UART) and segment 1 (flash)" || fail "[$1] DDR content"
+    [ "$(tr -d '\r' <"$TX" | grep -ac 'Jumping to')" = 1 ] && pass "[$1] exactly one 'Jumping' (after the UART load)" || fail "[$1] jump count"
+    no_overrun "$LOG" && pass "[$1] no UART RX overrun" || fail "[$1] UART RX overrun"
+    common_checks "$LOG"
 }
 
 hello_frame() {
@@ -182,6 +273,9 @@ rom-hello)
         pass "TEMT before the jump: 'Jumping to 0x80000000\\r\\n' completely sent before the first fetch from DDR" ||
         fail "UART TX not drained at the jump ($(grep -a 'first instruction fetch from DDR' "$LOG"))"
     grep -a "first instruction fetch from DDR" "$LOG" | sed 's/^.*: first/INFO:   first/'
+    sl="UART: segment 1: 0x80000000 + $(stat -c %s "$FRAMES/hello.payload") B, crc $(crc_of "$FRAMES/hello.payload"), last"
+    tr -d '\r' <"$LOGS/rom-hello.tx" | grep -aqxF "$sl" && pass "one-frame image: '$sl' after OK" || fail "no line '$sl'"
+    [ "$(tr -d '\r' <"$LOGS/rom-hello.tx" | grep -ac 'Jumping to')" = 1 ] && pass "exactly one 'Jumping'" || fail "jump count"
     tr -d '\r' <"$LOGS/rom-hello.tx" | grep -a "Hello\|hart=" | sed 's/^/INFO:   console: /'
     ;;
 rom-neg)
@@ -219,19 +313,370 @@ rom-neg)
     done < <(sed -nE 's/.*prompt ([0-9]+) cycles after the last RX byte.*/\1/p' "$LOG")
     common_checks "$LOG"
     ;;
-rom-qspi-fallback)
+qspi-boot)
+    # E6.2-VS (1): small frame (hello) in the flash at 0x400000, sw[0]=1;
+    # QSPI model in 32-bit mode, SCK ratio 4, STARTUPE2 swallowing 3 clocks
+    mk model-soc; hello_frame
+    run qspi-boot +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$FRAMES/hello.frm" \
+        +expect="Boot from QSPI flash (sw[0]=1), image at 0x00400000" \
+        +expect="QSPI: JEDEC ID 0x00012018 (16 MB), FIFO 256 words" \
+        +expect="QSPI: image load=0x80000000 size=$(stat -c %s "$FRAMES/hello.payload") entry=0x80000000" \
+        +expect="crc 0x$(python3 -c 'import sys,zlib; print("%08x" % zlib.crc32(open(sys.argv[1],"rb").read()))' "$FRAMES/hello.payload") OK" \
+        +expect="Jumping to 0x80000000" +expect="Hello from DDR" +expect="hart=0 a1=0x00000000 pc=0x8" +expect="blink 0" \
+        +check_mem=0x80000000:"$FRAMES/hello.payload" +tx_end='Jumping to 0x80000000\r\n' \
+        +fail_on=TRAP +fail_on="QSPI boot failed" +fail_on="Waiting for image" +max_cycles=$MAXC_ROM +post_cycles=2000
+    has "$LOG" "RESULT: PASS" && pass "JEDEC ID 0x00012018 (16 MB), FIFO 256 words, header, crc OK, Jumping to 0x80000000, Hello from DDR" ||
+        fail "QSPI boot ($(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' '))"
+    tl=$(tr -d '\r' <"$LOGS/qspi-boot.tx" | grep -a "^QSPI: [0-9]* B in")
+    echo "$tl" | grep -qE "^QSPI: [0-9]+ B in [0-9]+ ms \([0-9]+ KB/s\), 1 segment OK$" && pass "time/rate line: '$tl'" || fail "time/rate line: '$tl'"
+    sl="QSPI: segment 1: 0x80000000 + $(stat -c %s "$FRAMES/hello.payload") B, crc $(crc_of "$FRAMES/hello.payload") OK"
+    tr -d '\r' <"$LOGS/qspi-boot.tx" | grep -aqxF "$sl" && pass "segment line '$sl'" || fail "no segment line '$sl'"
+    tr -d '\r' <"$LOGS/qspi-boot.tx" | grep -aqF "(segment 1 at 0x00400000, last)" && pass "header line ends with '(segment 1 at 0x00400000, last)'" || fail "header line: no '(segment 1 at 0x00400000, last)'"
+    has "$LOG" "check_mem: DDR model holds the image" && pass "DDR == payload at the first instruction fetch from DDR" || fail "DDR content at the jump"
+    has "$LOG" "tx_end: last character left the UART before the jump" && pass "UART TX drained before the jump" || fail "UART TX not drained at the jump"
+    [ "$(tr -d '\r' <"$LOGS/qspi-boot.tx" | grep -ac 'Jumping to')" = 1 ] && pass "exactly one jump" || fail "jump count"
+    grep -aq "UART16550: rx_pops=0 " "$LOG" && pass "nothing received over the UART (pure QSPI boot)" || fail "UART RX used"
+    qspi_checks "$LOG" 1
+    common_checks "$LOG"
+    grep -a "flash cmd\|STARTUPE2" "$LOG" | sed 's/^.*QSPI /INFO:   /'
+    tr -d '\r' <"$LOGS/qspi-boot.tx" | grep -a "^QSPI\|^Boot from" | sed 's/^/INFO:   console: /'
+    ;;
+qspi-perf)
+    # E6.2-VS (2): 256 KB frame from the flash, pBus latency L = 2, 8, 16, 32
+    # (QSPI registers: L + qspi_axi_cycles); cycles per 32-bit word in the
+    # READ data phase vs the SPI bound 32 bits x SCK ratio 4 = 128
+    mk model-soc hello
+    B=$BUILD/hello/hello.bin
+    [ -f "$FRAMES/qspi256k.frm" ] || python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/qspi256k.frm" --payload "$B" \
+        --pad-to 262144 --seed 7 --payload-out "$FRAMES/qspi256k.payload"
+    PERF_L=${QSPI_PERF_L:-2 8 16 32}
+    for L in $PERF_L; do
+        ( run "qspi-perf-L$L" +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +io_lat=$L +qspi_img="$FRAMES/qspi256k.frm" \
+              +expect="QSPI: JEDEC ID 0x00012018 (16 MB), FIFO 256 words" +expect="QSPI: image load=0x80000000 size=262144 entry=0x80000000" \
+              +expect=" OK" +expect="Jumping to 0x80000000" +expect="Hello from DDR" \
+              +check_mem=0x80000000:"$FRAMES/qspi256k.payload" +fail_on=TRAP +fail_on="QSPI boot failed" \
+              +max_cycles=100000000 +post_cycles=2000 >/dev/null ) &
+    done
+    wait
+    printf 'INFO: %-4s %-12s %-10s %-10s %-9s %-12s %s\n' L "cyc/word" "KB/s(SPI)" "ROM ms" "ROM KB/s" "SS idle" "10.2 MB (s)"
+    for L in $PERF_L; do
+        LOG=$LOGS/qspi-perf-L$L.log
+        has "$LOG" "RESULT: PASS" && pass "L=$L: 256 KB frame, crc OK, DDR content, Hello from DDR" || fail "L=$L: $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+        has "$LOG" "check_mem: DDR model holds the image" && pass "L=$L: DDR content" || fail "L=$L: DDR content"
+        qspi_checks "$LOG" 0
+        common_checks "$LOG"
+        cpw=$(sed -nE 's/.*QSPI READ data phase: .* largest 262144 bytes, ([0-9.]+) cycles\/word.*/\1/p' "$LOG")
+        idle=$(sed -nE 's/.*SS0 asserted without shifting=([0-9]+) cycles.*/\1/p' "$LOG")
+        read -r ms kbs < <(tr -d '\r' <"$LOGS/qspi-perf-L$L.tx" | sed -nE 's/^QSPI: 262144 B in ([0-9]+) ms \(([0-9]+) KB\/s\).*/\1 \2/p')
+        awk -v c="${cpw:-0}" -v L=$L -v ms="${ms:-0}" -v kbs="${kbs:-0}" -v idle="${idle:-0}" -v hz=$CPU_HZ 'BEGIN {
+            spi = hz * 4 / c / 1024; t = 10229616 / 4 * c / hz;
+            printf "INFO: %-4s %-12.2f %-10.0f %-10s %-9s %-12s %.2f (data phase only), %.2f (at the ROM rate)\n", L, c, spi, ms, kbs, idle, t, 10229616 / 1024 / kbs }'
+        if awk -v c="${cpw:-9999}" 'BEGIN { exit !(c <= 135) }'; then pass "L=$L: $cpw cycles/word <= 135"
+        elif [ "$L" -gt "${QSPI_PERF_MAX_L:-16}" ]; then info "L=$L: $cpw cycles/word > 135 (CPU bound; above QSPI_PERF_MAX_L, not checked)"
+        else fail "L=$L: $cpw cycles/word > 135 (CPU bound)"; fi
+    done
+    ;;
+rom-qspi-fallback|qspi-fallback)
+    # E6.2-VS (3): every QSPI failure falls back to the UART loader, which
+    # then loads hello at 500 kbaud; sw[0]=0 never touches the QSPI window
+    mk model-soc; hello_frame
+    P=$FRAMES/hello.payload
+    python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/qmagic.frm" --payload "$P" --bad-magic
+    python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/qhdrcrc.frm" --payload "$P" --bad-hdr-crc
+    python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/qcrc.frm" --payload "$P" --bad-data-crc
+    UH=(+rx="$FRAMES/hello.frm" +rx_proto +expect="Waiting for image" +expect="K" +expect="OK" +expect="Jumping to 0x80000000"
+        +expect="Hello from DDR" +expect="hart=0 a1=0x00000000" +check_mem=0x80000000:"$P" +fail_on=TRAP +fail_on="E "
+        +max_cycles=$MAXC_ROM +post_cycles=2000)
+    # name : sw : flash args : reason
+    for v in "qfb-nodev:1:+qspi_absent:no controller" \
+             "qfb-erased:1::no image (erased flash)" \
+             "qfb-magic:1:+qspi_img=$FRAMES/qmagic.frm:magic" \
+             "qfb-hdrcrc:1:+qspi_img=$FRAMES/qhdrcrc.frm:hdr-crc" \
+             "qfb-crc:1:+qspi_img=$FRAMES/qcrc.frm:CRC ERR" \
+             "qfb-sw0:0:+qspi_img=$FRAMES/hello.frm:"; do
+        IFS=: read -r name sw fa reason <<<"$v"
+        if [ -n "$reason" ]; then ex=(+expect="Boot from QSPI flash (sw[0]=1)" +expect="QSPI boot failed: $reason, falling back to UART")
+        else ex=(+fail_on="Boot from QSPI"); fi
+        # shellcheck disable=SC2086
+        ( run "$name" +rom="$ROM" "${UART[@]}" +sw=$sw "${QSPI_ARGS[@]}" $fa "${ex[@]}" "${UH[@]}" >/dev/null ) &
+    done
+    wait
+    for v in nodev erased magic hdrcrc crc sw0; do
+        LOG=$LOGS/qfb-$v.log; TX=$LOGS/qfb-$v.tx
+        msg=$(tr -d '\r' <"$TX" | grep -a "QSPI boot failed" || echo "(no QSPI attempt)")
+        has "$LOG" "RESULT: PASS" && pass "[$v] '$msg', UART hello: K, OK, Jumping, Hello from DDR" ||
+            fail "[$v] $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+        has "$LOG" "check_mem: DDR model holds the image" && pass "[$v] DDR holds the UART loaded hello at the jump" || fail "[$v] DDR content"
+        [ "$(tr -d '\r' <"$TX" | grep -ac 'Jumping to')" = 1 ] && pass "[$v] exactly one jump (after the UART load)" || fail "[$v] jump count"
+        no_overrun "$LOG" && pass "[$v] no UART RX overrun" || fail "[$v] UART RX overrun"
+        line_rate "$LOG" rx
+        common_checks "$LOG"
+        win=$(sed -nE 's/.*QSPI window 0x93000000: pBus reads=([0-9]+) writes=([0-9]+).*/\1 \2/p' "$LOG")
+        dec=$(sed -nE 's/.*pBus: reads=.* DECERR=([0-9]+)$/\1/p' "$LOG")
+        case $v in
+        nodev)
+            [ "$dec" = 1 ] && pass "[nodev] exactly 1 DECERR on pBus ($(grep -a 'pBus DECERR' "$LOG" | sed 's/^.*: pBus/pBus/'))" || fail "[nodev] DECERR count $dec"
+            [ "$win" = "1 0" ] && pass "[nodev] QSPI window: 1 read (probe), 0 writes" || fail "[nodev] QSPI window accesses: '$win'" ;;
+        sw0)
+            [ "$win" = "0 0" ] && pass "[sw0] QSPI window untouched: 0 reads, 0 writes" || fail "[sw0] QSPI window accesses: '$win'"
+            [ "$dec" = 0 ] && pass "[sw0] no DECERR" || fail "[sw0] DECERR $dec" ;;
+        *)
+            [ "$dec" = 0 ] && pass "[$v] no DECERR" || fail "[$v] DECERR $dec"
+            qspi_checks "$LOG" 0 "[$v] " ;;
+        esac
+    done
+    ;;
+qspi-range)
+    # E6.2-VS (4): a frame ending exactly at IMAGE_DDR_END = 0x8FFFF000 is
+    # accepted, one byte more gives 'range'; over the UART and from the flash.
+    # Payload = position independent tests/qspi/boundary.S
+    mk model-soc; hello_frame
+    mkdir -p "$BUILD/prog"
+    ${CROSS:-riscv64-unknown-elf-}gcc -march=rv32ima_zicsr -mabi=ilp32 -nostdlib -nostartfiles -static -Wl,-Ttext=0 \
+        -Wl,--no-warn-rwx-segments "$SIM_DIR/tests/qspi/boundary.S" -o "$BUILD/prog/boundary.elf" || { echo "FAIL: boundary.S"; exit 1; }
+    ${CROSS:-riscv64-unknown-elf-}objcopy -O binary "$BUILD/prog/boundary.elf" "$BUILD/prog/boundary.bin"
+    END=$((0x8FFFF000))
+    # unaligned: 3 filler bytes + program + 1024 filler bytes; aligned: program + 1024 bytes
+    python3 - "$BUILD/prog/boundary.bin" "$FRAMES" <<'PY'
+import random, sys
+prog = open(sys.argv[1], "rb").read()
+rnd = random.Random(11)
+fill = lambda n: bytes(rnd.getrandbits(8) for _ in range(n))
+open(sys.argv[2] + "/bnd_u.payload", "wb").write(fill(3) + prog + fill(1024))
+open(sys.argv[2] + "/bnd_a.payload", "wb").write(prog + fill(1024))
+PY
+    for k in u a; do
+        p=$FRAMES/bnd_$k.payload; n=$(stat -c %s "$p")
+        addr=$((END - n)); off=$([ $k = u ] && echo 3 || echo 0)
+        eval "ADDR_$k=$addr ENTRY_$k=$((addr + off))"
+        python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/bnd_$k.frm" --payload "$p" --addr $addr --entry $((addr + off))
+        head -c 1 /dev/zero | cat "$p" - >"$FRAMES/bnd_${k}1.payload"
+        python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/bnd_${k}1.frm" --payload "$FRAMES/bnd_${k}1.payload" --addr $addr --entry $((addr + off))
+        info "frame $k: load_addr $(printf 0x%08x $addr) size $n entry $(printf 0x%08x $((addr + off))) end $(printf 0x%08x $((addr + n))); +1 B: end $(printf 0x%08x $((addr + n + 1)))"
+    done
+    python3 "$SIM_DIR/scripts/mkframe.py" --cat "$FRAMES/bnd_uart.frm" "$FRAMES/bnd_u1.frm" "$FRAMES/bnd_u.frm"
+    hx() { printf 0x%08x "$1"; }
+    hxl() { printf 0x%08x "$1" | tr A-F a-f; }
+    B_OK() { echo "Boundary payload running at pc=$(hxl "$1")"; }
+    ( run bnd-uart +rom="$ROM" "${UART[@]}" +rx="$FRAMES/bnd_uart.frm" +rx_proto +rx_send_rest \
+        +expect="E range" +expect="Waiting for image" +expect="K" +expect="OK" +expect="Jumping to $(hx $ENTRY_u)" +expect="$(B_OK $ENTRY_u)" \
+        +check_mem=$ADDR_u:"$FRAMES/bnd_u.payload" +fail_on=TRAP +fail_on="CRC ERR" +max_cycles=$MAXC_ROM +post_cycles=2000 >/dev/null ) &
+    for k in u a; do
+        eval "a=\$ADDR_$k e=\$ENTRY_$k"
+        ( run bnd-qspi-$k +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$FRAMES/bnd_$k.frm" \
+            +expect="QSPI: image load=$(hx $a) size=$(stat -c %s "$FRAMES/bnd_$k.payload") entry=$(hx $e)" +expect=" OK" \
+            +expect="Jumping to $(hx $e)" +expect="$(B_OK $e)" +check_mem=$a:"$FRAMES/bnd_$k.payload" \
+            +fail_on=TRAP +fail_on="QSPI boot failed" +max_cycles=$MAXC_ROM +post_cycles=2000 >/dev/null ) &
+    done
+    ( run bnd-qspi-u1 +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$FRAMES/bnd_u1.frm" \
+        +expect="QSPI boot failed: range, falling back to UART" "${HELLO_EXP[@]}" +rx="$FRAMES/hello.frm" +rx_proto \
+        +check_mem=0x80000000:"$FRAMES/hello.payload" +fail_on=TRAP +max_cycles=$MAXC_ROM +post_cycles=2000 >/dev/null ) &
+    wait
+    LOG=$LOGS/bnd-uart.log
+    has "$LOG" "RESULT: PASS" && pass "UART: frame ending at 0x8FFFF001 -> 'E range'; frame ending at 0x8FFFF000 (load $(hx $ADDR_u), unaligned) -> K, OK, jump, payload runs" ||
+        fail "UART boundary: $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+    has "$LOG" "host: header rejected: E range" && pass "UART: +1 B frame rejected in the header ('E range')" || fail "UART: no E range"
+    has "$LOG" "check_mem: DDR model holds the image" && pass "UART: DDR content up to 0x8FFFEFFF" || fail "UART: DDR content"
+    common_checks "$LOG"
+    for k in u a; do
+        LOG=$LOGS/bnd-qspi-$k.log
+        has "$LOG" "RESULT: PASS" && pass "QSPI ($k): frame ending exactly at 0x8FFFF000 accepted, crc OK, jump, payload runs" ||
+            fail "QSPI boundary ($k): $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+        has "$LOG" "check_mem: DDR model holds the image" && pass "QSPI ($k): DDR content up to 0x8FFFEFFF" || fail "QSPI ($k): DDR content"
+        qspi_checks "$LOG" 0 "($k) "
+        common_checks "$LOG"
+        grep -a "flash cmd 0x03" "$LOG" | sed "s/^.*QSPI /INFO:   ($k) /" | head -8
+    done
+    LOG=$LOGS/bnd-qspi-u1.log
+    has "$LOG" "RESULT: PASS" && pass "QSPI: frame ending at 0x8FFFF001 -> 'QSPI boot failed: range', UART hello loads" ||
+        fail "QSPI +1 B: $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+    has "$LOG" "check_mem: DDR model holds the image" && pass "QSPI +1 B: DDR holds the UART hello" || fail "QSPI +1 B: DDR content"
+    grep -aqE "flash cmd 0x03 READ addr=0x400018" "$LOG" && fail "QSPI +1 B: payload read although the header was rejected" || pass "QSPI +1 B: no payload read after the rejected header"
+    qspi_checks "$LOG" 0 "(u1) "
+    common_checks "$LOG"
+    ;;
+qspi-full)
+    # Optional, not in TESTS: the Yocto flash image build/flash/flash-img.bin
+    # (E6.2b: segmented, Linux @0x80400000 + OpenSBI @0x80000000, ~6.3 MB)
+    # from the flash to the jump and the OpenSBI banner. Every frame of the
+    # image is parsed here and checked in DDR (check_mem per segment).
     mk model-soc
-    run rom-qspi-nodev +rom="$ROM" "${UART[@]}" +sw=1 +qspi_absent +expect="Boot from QSPI flash (sw[0]=1)" \
-        +expect="QSPI boot failed: no controller, falling back to UART" +expect="Waiting for image" \
-        +fail_on=TRAP +max_cycles=$MAXC_ROM +post_cycles=2000
-    has "$LOG" "RESULT: PASS" && pass "sw[0]=1, no AXI Quad SPI (DECERR): 'QSPI boot failed: no controller', UART prompt" || fail "QSPI absent fallback"
-    has "$LOG" "pBus DECERR read 0x93" && pass "DECERR at 0x9300_0000 handled by the ROM (guarded load -> access fault -> resume)" || fail "no DECERR seen"
+    IMG=${FLASH_IMG:-$TOP/build/flash/flash-img.bin}
+    [ -f "$IMG" ] || { echo "FAIL: $IMG not found (tools/mk-flash-img.sh)"; exit 1; }
+    info "image $IMG: $(stat -c %s "$IMG") B, md5 $(md5sum <"$IMG" | cut -c1-8)"
+    # frames: "<load> <size> <entry> <crc> <flash offset>" + payload files full.<n>.payload
+    mapfile -t FR < <(python3 - "$IMG" "$FRAMES" <<'PY'
+import struct, sys, zlib
+d = open(sys.argv[1], "rb").read()
+off, n = 0, 0
+while off + 24 <= len(d):
+    m, a, sz, e, cp, ch = struct.unpack_from("<6I", d, off)
+    assert m == 0x4C565242 and zlib.crc32(d[off:off + 20]) & 0xFFFFFFFF == ch, "bad header at %#x" % off
+    pl = d[off + 24:off + 24 + sz]
+    assert len(pl) == sz and zlib.crc32(pl) & 0xFFFFFFFF == cp, "bad payload at %#x" % off
+    n += 1
+    open("%s/full.%d.payload" % (sys.argv[2], n), "wb").write(pl)
+    print("0x%08x %d 0x%08x 0x%08x 0x%08x" % (a, sz, e, cp, 0x400000 + off))
+    if e != 0xFFFFFFFF:
+        break
+    off = (off + 24 + sz + 3) & ~3
+PY
+)
+    [ "${#FR[@]}" -ge 1 ] || { echo "FAIL: no frame parsed"; exit 1; }
+    EXP=(+expect="QSPI: JEDEC ID 0x00012018 (16 MB), FIFO 256 words"); CHK=(); total=0; i=0
+    for f in "${FR[@]}"; do
+        read -r a sz e c o <<<"$f"; i=$((i + 1)); total=$((total + sz))
+        info "frame $i @flash $o: load $a size $sz entry $e crc $c"
+        EXP+=(+expect="QSPI: segment $i: $a + $sz B, crc $c OK")
+        CHK+=(+check_mem=$a:"$FRAMES/full.$i.payload")
+        entry=$e
+    done
+    sg=$([ $i = 1 ] && echo segment || echo segments)
+    run qspi-full +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$IMG" "${EXP[@]}" \
+        +expect="QSPI: $total B in " +expect=", $i $sg OK" +expect="Jumping to $entry" +expect="OpenSBI v1.4" \
+        "${CHK[@]}" +fail_on=TRAP +fail_on="QSPI boot failed" +max_cycles=${FULL_MAX_CYCLES:-600000000} +post_cycles=2000
+    has "$LOG" "RESULT: PASS" && pass "full image: $i frames, crc OK each, '$total B ..., $i $sg OK', jump to $entry, OpenSBI banner" || fail "full image: $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+    has "$LOG" "check_mem: DDR model holds the image" && pass "DDR == every segment payload at the first instruction fetch from DDR" || fail "DDR content"
+    [ "$(tr -d '\r' <"$LOGS/qspi-full.tx" | grep -ac 'Jumping to')" = 1 ] && pass "exactly one 'Jumping'" || fail "jump count"
+    qspi_checks "$LOG" 0
     common_checks "$LOG"
-    run rom-qspi-erased +rom="$ROM" "${UART[@]}" +sw=1 +expect="QSPI: JEDEC ID 0x00012018" \
-        +expect="QSPI boot failed: no image (erased flash), falling back to UART" +expect="Waiting for image" \
-        +fail_on=TRAP +max_cycles=$MAXC_ROM +post_cycles=2000
-    has "$LOG" "RESULT: PASS" && pass "sw[0]=1, erased flash model: JEDEC ID read, 'no image (erased flash)', UART prompt" || fail "erased flash fallback"
-    common_checks "$LOG"
+    tr -d '\r' <"$LOGS/qspi-full.tx" | grep -a "^QSPI" | sed 's/^/INFO:   console: /'
+    grep -a "QSPI READ data phase\|first instruction fetch from DDR\|expect\[.*OpenSBI" "$LOG" | sed 's/^\[TB\] *\([0-9]*\): /INFO:   @\1 /'
+    ;;
+qspi-seg|qspi-seg-neg|qspi-seg-end|uart-seg)
+    # E6.2b-VS: segmented images (ROM src-f078d58c and later). Frames:
+    #   s1  1001 B random  @0x80100000, entry 0xFFFFFFFF (odd size: 3 B pad)
+    #   s2  2050 B random  @0x80200003, entry 0xFFFFFFFF (unaligned load)
+    #   s3  hello (773 B)  @0x80000000, entry 0x80000000 (last)
+    # Flash image: frames at 4-byte boundaries (mkframe.py --cat --align 4)
+    mk model-soc; hello_frame
+    seg_frames
+    case $TEST in
+    qspi-seg)
+        run qseg-3 +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$FRAMES/seg_123.flash" \
+            +expect="QSPI: image load=0x80100000 size=1001 entry=0xffffffff (segment 1 at 0x00400000, more follow)" \
+            +expect="QSPI: segment 1: 0x80100000 + 1001 B, crc $(crc_of "$FRAMES/s1.payload") OK" \
+            +expect="QSPI: image load=0x80200003 size=2050 entry=0xffffffff (segment 2 at $(hx $S2_OFF), more follow)" \
+            +expect="QSPI: segment 2: 0x80200003 + 2050 B, crc $(crc_of "$FRAMES/s2.payload") OK" \
+            +expect="QSPI: image load=0x80000000 size=773 entry=0x80000000 (segment 3 at $(hx $S3_OFF), last)" \
+            +expect="QSPI: segment 3: 0x80000000 + 773 B, crc $(crc_of "$FRAMES/hello.payload") OK" \
+            +expect="QSPI: 3824 B in " +expect=", 3 segments OK" +expect="Jumping to 0x80000000" +expect="Hello from DDR" \
+            +expect="hart=0 a1=0x00000000" "${SEG_CHK[@]}" +tx_end='Jumping to 0x80000000\r\n' \
+            +fail_on=TRAP +fail_on="QSPI boot failed" +fail_on="Waiting for image" +max_cycles=$MAXC_ROM +post_cycles=2000
+        has "$LOG" "RESULT: PASS" && pass "3 frames from the flash: header + 'segment n ... OK' per frame, '3824 B ..., 3 segments OK', jump, Hello from DDR" ||
+            fail "3 frames: $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+        seg_mem_checks "$LOG"
+        [ "$(tr -d '\r' <"$LOGS/qseg-3.tx" | grep -ac 'Jumping to')" = 1 ] && pass "exactly one 'Jumping' (after the last frame)" || fail "jump count"
+        grep -aq "UART16550: rx_pops=0 " "$LOG" && pass "nothing received over the UART" || fail "UART RX used"
+        tl=$(tr -d '\r' <"$LOGS/qseg-3.tx" | grep -a "^QSPI: [0-9]* B in")
+        echo "$tl" | grep -qE "^QSPI: 3824 B in [0-9]+ ms \([0-9]+ KB/s\), 3 segments OK$" && pass "total line: '$tl'" || fail "total line: '$tl'"
+        # the ROM reads exactly the frames: header + payload READs at the expected flash offsets
+        for o in 0x400000 0x400018 $(printf '0x%x 0x%x' $S2_OFF $((S2_OFF + 24))) $(printf '0x%x 0x%x' $S3_OFF $((S3_OFF + 24))); do
+            grep -aqE "flash cmd 0x03 READ addr=0x0*${o#0x} " "$LOG" && pass "flash READ at $o" || fail "no flash READ at $o"
+        done
+        qspi_checks "$LOG" 0
+        common_checks "$LOG"
+        tr -d '\r' <"$LOGS/qseg-3.tx" | grep -a "^QSPI\|^Jumping" | sed 's/^/INFO:   console: /'
+        ;;
+    qspi-seg-neg)
+        # second frame broken in various ways; the first frame is loaded, then
+        # the ROM falls back to the UART, which loads hello
+        P=$FRAMES/hello.payload
+        python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/neg_hdr.frm" --payload "$P" --bad-hdr-crc
+        python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/neg_crc.frm" --payload "$P" --bad-data-crc
+        python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/neg_magic.frm" --payload "$P" --bad-magic
+        n=$(stat -c %s "$P")
+        python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/neg_range.frm" --payload "$P" --addr $((0x8FFFF000 - n + 1)) --entry $((0x8FFFF000 - n + 4))
+        # header only: size 12 MB (in DDR) beyond the flash end at this offset
+        python3 - "$FRAMES/neg_size.frm" <<'PY'
+import struct, sys, zlib
+h = struct.pack("<5I", 0x4C565242, 0x80000000, 0x00C00000, 0xFFFFFFFF, 0)
+open(sys.argv[1], "wb").write(h + struct.pack("<I", zlib.crc32(h) & 0xFFFFFFFF))
+PY
+        for k in hdr crc magic range size; do
+            python3 "$SIM_DIR/scripts/mkframe.py" --cat --align 4 "$FRAMES/neg_$k.flash" "$FRAMES/s1.frm" "$FRAMES/neg_$k.frm"
+        done
+        cp "$FRAMES/s1.frm" "$FRAMES/neg_erased.flash"
+        S1OK="QSPI: segment 1: 0x80100000 + 1001 B, crc $(crc_of "$FRAMES/s1.payload") OK"
+        for v in "erased:missing segment (erased flash)" "hdr:hdr-crc" "crc:CRC ERR" "range:range" \
+                 "magic:magic" "size:size (beyond flash end)"; do
+            k=${v%%:*}; reason=${v#*:}
+            ( run "qsegneg-$k" +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$FRAMES/neg_$k.flash" \
+                +expect="$S1OK" +expect="QSPI boot failed: $reason, falling back to UART" \
+                "${SEG_UART_HELLO[@]}" >/dev/null ) &
+        done
+        wait
+        for v in erased hdr crc range magic size; do
+            LOG=$LOGS/qsegneg-$v.log; TX=$LOGS/qsegneg-$v.tx
+            msg=$(tr -d '\r' <"$TX" | grep -a "QSPI boot failed")
+            seg_uart_hello_checks "$v" "$msg"
+            tr -d '\r' <"$TX" | grep -aqE "^QSPI: [0-9]+ B in" && fail "[$v] total line printed after a failed frame" || pass "[$v] no total/'segments OK' line"
+            qspi_checks "$LOG" 0 "[$v] "
+            # only the CRC case gets past the header checks of frame 2
+            if [ "$v" = crc ]; then
+                tr -d '\r' <"$TX" | grep -aqF "(segment 2 at $(hx $S2_OFF), last)" && pass "[crc] header line of segment 2 printed before the payload check" || fail "[crc] no segment 2 header line"
+            else
+                tr -d '\r' <"$TX" | grep -aqF "(segment 2 at" && fail "[$v] segment 2 header line printed" || pass "[$v] frame 2 rejected in the header (no header line)"
+            fi
+        done
+        ;;
+    qspi-seg-end)
+        # not in TESTS (~12 min): one non-last frame filling the flash up to
+        # its end (0x400000 + 24 + 0xBFFFE8 = 0x1000000): the next header would
+        # start past the end -> "no last segment (flash end)", then UART hello
+        S=$((0xBFFFE8))
+        # segment 1 is the 12 MB frame here, not s1
+        SEG_UART_HELLO=("${SEG_UART_HELLO[@]/+check_mem=0x80100000:*/}")
+        END_CHK=(+check_mem=0x80100000:"$FRAMES/end.payload")
+        [ -f "$FRAMES/end.payload" ] || python3 -c 'import random,sys; open(sys.argv[1],"wb").write(random.Random(13).randbytes(int(sys.argv[2])))' "$FRAMES/end.payload" $S
+        python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/end.frm" --payload "$FRAMES/end.payload" --addr 0x80100000 --entry 0xffffffff
+        info "frame: 0x400000 + 24 + $S B = flash end $(printf 0x%x $((0x400000 + 24 + S)))"
+        run qseg-end +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$FRAMES/end.frm" \
+            +expect="QSPI: image load=0x80100000 size=$S entry=0xffffffff (segment 1 at 0x00400000, more follow)" \
+            +expect="QSPI: segment 1: 0x80100000 + $S B, crc $(crc_of "$FRAMES/end.payload") OK" \
+            +expect="QSPI boot failed: no last segment (flash end), falling back to UART" \
+            "${SEG_UART_HELLO[@]/+max_cycles=*/+max_cycles=600000000}" "${END_CHK[@]}"
+        TX=$LOGS/qseg-end.tx
+        seg_uart_hello_checks end "$(tr -d '\r' <"$LOGS/qseg-end.tx" | grep -a 'QSPI boot failed')"
+        qspi_checks "$LOG" 0
+        grep -a "QSPI READ data phase" "$LOG" | sed 's/^.*: QSPI/INFO:   QSPI/'
+        ;;
+    uart-seg)
+        # two frames over the UART, then the same with a bad-magic frame
+        # after the non-last frame ('E magic'), followed by a good sequence
+        python3 "$SIM_DIR/scripts/mkframe.py" "$FRAMES/useg_bad.frm" --payload "$FRAMES/hello.payload" --bad-magic
+        python3 "$SIM_DIR/scripts/mkframe.py" --cat "$FRAMES/useg_2.frm" "$FRAMES/s1.frm" "$FRAMES/hello.frm"
+        python3 "$SIM_DIR/scripts/mkframe.py" --cat "$FRAMES/useg_magic.frm" "$FRAMES/s1.frm" "$FRAMES/useg_bad.frm" \
+            "$FRAMES/s1.frm" "$FRAMES/hello.frm"
+        L1="UART: segment 1: 0x80100000 + 1001 B, crc $(crc_of "$FRAMES/s1.payload"), more follow"
+        L2="UART: segment 2: 0x80000000 + 773 B, crc $(crc_of "$FRAMES/hello.payload"), last"
+        CHK=(+check_mem=0x80100000:"$FRAMES/s1.payload" +check_mem=0x80000000:"$FRAMES/hello.payload" +check_mem=0x801003e9:"$FRAMES/guard3.bin")
+        ( run useg-2 +rom="$ROM" "${UART[@]}" +rx="$FRAMES/useg_2.frm" +rx_proto \
+            +expect="Waiting for image" +expect="K" +expect="OK" +expect="$L1" +expect="K" +expect="OK" +expect="$L2" \
+            +expect="Jumping to 0x80000000" +expect="Hello from DDR" +expect="hart=0 a1=0x00000000" "${CHK[@]}" \
+            +tx_end='Jumping to 0x80000000\r\n' +fail_on=TRAP +fail_on="E " +fail_on="CRC ERR" +max_cycles=$MAXC_ROM +post_cycles=2000 >/dev/null ) &
+        ( run useg-magic +rom="$ROM" "${UART[@]}" +rx="$FRAMES/useg_magic.frm" +rx_proto +rx_send_rest \
+            +expect="$L1" +expect="E magic" +expect="Waiting for image" +expect="$L1" +expect="$L2" \
+            +expect="Jumping to 0x80000000" +expect="Hello from DDR" "${CHK[@]}" \
+            +fail_on=TRAP +fail_on="CRC ERR" +max_cycles=$MAXC_ROM +post_cycles=2000 >/dev/null ) &
+        wait
+        for n in useg-2 useg-magic; do
+            LOG=$LOGS/$n.log; TX=$LOGS/$n.tx
+            has "$LOG" "RESULT: PASS" && pass "[$n] K/OK/'$L1', K/OK/'$L2', Jumping, Hello from DDR" ||
+                fail "[$n] $(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' ')"
+            has "$LOG" "check_mem: DDR model holds the image (all 3 regions)" && pass "[$n] DDR: segment 1, segment 2 and the 3 bytes after segment 1 (untouched 0xCC)" || fail "[$n] DDR content"
+            [ "$(tr -d '\r' <"$TX" | grep -ac 'Jumping to')" = 1 ] && pass "[$n] exactly one 'Jumping'" || fail "[$n] jump count"
+            [ "$(grep -ac 'host: segment line ".*more follow"' "$LOG")" -ge 1 ] && pass "[$n] host sent the next header right after the 'more follow' line" || fail "[$n] host continuation"
+            no_overrun "$LOG" && pass "[$n] no UART RX overrun" || fail "[$n] UART RX overrun"
+            line_rate "$LOG" rx
+            common_checks "$LOG"
+        done
+        has "$LOGS/useg-magic.log" "host: header rejected: E magic" && pass "[useg-magic] bad magic after a non-last frame -> 'E magic', sequence restarted from frame 1" || fail "[useg-magic] no E magic"
+        bad=$(tr -d '\r' <"$LOGS/useg-magic.tx" | awk '/^E magic/ { getline nxt; if (nxt != "Waiting for image on UART (h = help)") print nxt }')
+        [ -z "$bad" ] && pass "[useg-magic] prompt right after 'E magic'" || fail "[useg-magic] after E magic: '$bad'"
+        tr -d '\r' <"$LOGS/useg-magic.tx" | grep -a "^UART: segment\|^E \|^Jumping" | sed 's/^/INFO:   console: /'
+        ;;
+    esac
     ;;
 axi-w-before-aw)
     mk model-soc; hello_frame
@@ -323,6 +768,28 @@ timer)
     [ "$RC" = 0 ] && has "$LOG" "TIMER PASS" && pass "timer program: all subtests PASS" || fail "timer program"
     grep -a "^T[A-G]\|^reset" "$LOG" | tr -d '\r' | sed 's/^/INFO:   /'
     common_checks "$LOG"
+    ;;
+plic-edge)
+    # E7.1b-V: rising edge gateway of source 3 (patch 0001-plic-edge-sources);
+    # probe model: the testbench monitors the gateway (ip/waitCompletion/pending)
+    mk model-soc-probe soc-progs
+    MODEL=$BUILD/model_soc_probe/Vvexii_axi
+    run plic-edge +rom="$BUILD/prog/plic_edge.bin" +uart16550 +max_cycles=20000000
+    [ "$RC" = 0 ] && has "$LOG" "PLIC EDGE PASS" && pass "PLIC edge program: all subtests EA..EL PASS" || fail "PLIC edge program"
+    grep -a "^E[A-L] \|^irq_edge pulses\|^failed" "$LOG" | tr -d '\r' | sed 's/^/INFO:   /'
+    gw=$(grep -a "plic gw3:" "$LOG" | tail -1 | sed 's/^.*plic gw3: //')
+    info "gateway 3 monitor: $gw"
+    grep -aqE "plic gw3: .* lost=0 bad_forward=0" "$LOG" && pass "monitor: no edge lost, every pending edge forwarded after the complete" ||
+        fail "monitor: lost edge or pending not forwarded"
+    n_srv=$(echo "$gw" | sed -nE 's/.*claim\.\.complete=([0-9]+).*/\1/p')
+    n_cpl=$(echo "$gw" | sed -nE 's/.*in the completion cycle=([0-9]+).*/\1/p')
+    n_que=$(echo "$gw" | sed -nE 's/.*request not claimed=([0-9]+).*/\1/p')
+    n_mrg=$(echo "$gw" | sed -nE 's/.*merged into pending=([0-9]+).*/\1/p')
+    [ "${n_srv:-0}" -ge 10 ] && [ "${n_que:-0}" -ge 10 ] && [ "${n_mrg:-0}" -ge 1 ] &&
+        pass "coverage: edges in claim..complete=$n_srv (in the completion cycle=$n_cpl), before the claim=$n_que, merged=$n_mrg" ||
+        fail "coverage: claim..complete=${n_srv:-?} before the claim=${n_que:-?} merged=${n_mrg:-?}"
+    common_checks "$LOG"
+    MODEL=$BUILD/model_soc/Vvexii_axi
     ;;
 plic)
     mk model-soc soc-progs

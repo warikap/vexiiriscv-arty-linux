@@ -5,7 +5,8 @@
 #
 # Usage: vivado -mode batch -nojournal -nolog -source package_ip.tcl
 #        (run from build/, see Makefile target 'ip')
-# Inputs: src/vexii_axi.v, src/vexii_rams.v, rtl/VexiiArty.v, src/bd/bd.tcl
+# Inputs: src/vexii_axi.v, src/vexii_rams.v, rtl/VexiiArty.v, src/bd/bd.tcl,
+#         rtl/VexiiArty.gen.txt (SocGen command line: --plic-edge-sources)
 # Output: repo/component.xml (+ imported sources, xgui)
 #
 ###################################################################
@@ -88,6 +89,7 @@ set periph [expect_busif $core m_axi_periph xilinx.com:interface:aximm: master]
 expect_busif $core aclk    xilinx.com:signal:clock:     slave
 expect_busif $core aresetn xilinx.com:signal:reset:     slave
 expect_busif $core irq     xilinx.com:signal:interrupt: slave
+expect_busif $core irq_edge xilinx.com:signal:interrupt: slave
 
 expect_busif_param $mem    PROTOCOL         AXI4
 expect_busif_param $mem    ID_WIDTH         4
@@ -104,17 +106,50 @@ expect_busif_param $periph PROTOCOL         AXI4LITE
 # NULL:LEVEL_HIGH, constant 0 bits are NULL), which a fixed value would reject
 # with BD 41-238. bd/bd.tcl (post_propagate) fails the validation instead when
 # any driven bit is not LEVEL_HIGH.
+#
+# irq_edge is EDGE_RISING, for the sources with rising edge gateways
+# (--plic-edge-sources, patch 0001-plic-edge-sources), resolved the same way;
+# bd/bd.tcl checks per bit that irq_edge drives only those sources and irq
+# none of them.
 set irq_bi [ipx::get_bus_interfaces irq -of_objects $core]
 expect_busif_param $irq_bi SENSITIVITY LEVEL_HIGH
 set_property value_resolve_type generated [ipx::get_bus_parameters SENSITIVITY -of_objects $irq_bi]
+set irq_edge_bi [ipx::get_bus_interfaces irq_edge -of_objects $core]
+expect_busif_param $irq_edge_bi SENSITIVITY EDGE_RISING
+set_property value_resolve_type generated [ipx::get_bus_parameters SENSITIVITY -of_objects $irq_edge_bi]
 
 set n_busif [llength [ipx::get_bus_interfaces -of_objects $core]]
-if {$n_busif != 5} {
-    error "Expected 5 bus interfaces, found $n_busif: [get_property name [ipx::get_bus_interfaces -of_objects $core]]"
+if {$n_busif != 6} {
+    error "Expected 6 bus interfaces, found $n_busif: [get_property name [ipx::get_bus_interfaces -of_objects $core]]"
 }
 
 #------------------------------------------------------------------
-# Block design hooks (bd/bd.tcl, irq sensitivity check)
+# PLIC_EDGE_SOURCES: read-only IP parameter with the PLIC source ids that
+# have rising edge gateways in the packaged netlist, comma separated
+# ("" = none). Taken from the SocGen command line recorded by 'make gen'
+# in rtl/VexiiArty.gen.txt, i.e. from the options the netlist was really
+# generated with; used by bd/bd.tcl. No HDL parameter (the netlist is fixed).
+#------------------------------------------------------------------
+set gen_txt [file join $script_dir rtl VexiiArty.gen.txt]
+set fh [open $gen_txt r]
+set gen_info [read $fh]
+close $fh
+if {![regexp -line {^command:.*} $gen_info gen_cmd]} {
+    error "No 'command:' line in $gen_txt"
+}
+set edge_sources ""
+regexp -- {--plic-edge-sources=([0-9,]+)} $gen_cmd -> edge_sources
+puts "INFO: PLIC_EDGE_SOURCES = '$edge_sources'"
+set up [ipx::add_user_parameter PLIC_EDGE_SOURCES $core]
+set_property value_resolve_type user $up
+set_property display_name "PLIC sources with rising edge gateways" $up
+set_property description "PLIC source ids with rising edge gateways (SocGen --plic-edge-sources), fixed by the netlist" $up
+set_property value $edge_sources $up
+set_property value_format string $up
+set_property enablement_value false $up
+
+#------------------------------------------------------------------
+# Block design hooks (bd/bd.tcl, irq / irq_edge sensitivity check)
 #------------------------------------------------------------------
 file mkdir [file join $repo_dir bd]
 file copy -force [file join $script_dir src bd bd.tcl] [file join $repo_dir bd bd.tcl]

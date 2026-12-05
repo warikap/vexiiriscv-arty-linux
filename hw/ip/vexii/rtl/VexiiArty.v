@@ -1764,7 +1764,7 @@ module VexiiArty (
     .litex_clk                (litex_clk                                                ), //i
     .litex_reset              (litex_reset                                              )  //i
   );
-  TilelinkPlic peripheral_plic_intc_thread_logic (
+  TilelinkPlicEdge peripheral_plic_intc_thread_logic (
     .io_bus_a_valid           (peripheral_plic_intc_node_bus_a_valid                         ), //i
     .io_bus_a_ready           (peripheral_plic_intc_thread_logic_io_bus_a_ready              ), //o
     .io_bus_a_payload_opcode  (peripheral_plic_intc_node_bus_a_payload_opcode[2:0]           ), //i
@@ -5198,7 +5198,7 @@ module AxiLite4Bridge (
 
 endmodule
 
-module TilelinkPlic (
+module TilelinkPlicEdge (
   input  wire          io_bus_a_valid,
   output wire          io_bus_a_ready,
   input  wire [2:0]    io_bus_a_payload_opcode,
@@ -5269,7 +5269,7 @@ module TilelinkPlic (
   wire       [19:0]   _zz_factory_address;
   wire                _zz_gateways_0_ip;
   wire                _zz_gateways_1_ip;
-  wire                _zz_gateways_2_ip;
+  wire                _zz_gateways_2_rise;
   wire                _zz_gateways_3_ip;
   wire                _zz_gateways_4_ip;
   wire                _zz_gateways_5_ip;
@@ -5309,119 +5309,122 @@ module TilelinkPlic (
   wire       [1:0]    gateways_2_priority;
   reg                 gateways_2_ip;
   reg                 gateways_2_waitCompletion;
-  wire                when_PlicGateway_l21_2;
+  reg                 gateways_2_pending;
+  reg                 _zz_gateways_2_rise_1;
+  wire                gateways_2_rise;
+  wire                when_PlicEdge_l30;
   wire       [1:0]    gateways_3_priority;
   reg                 gateways_3_ip;
   reg                 gateways_3_waitCompletion;
-  wire                when_PlicGateway_l21_3;
+  wire                when_PlicGateway_l21_2;
   wire       [1:0]    gateways_4_priority;
   reg                 gateways_4_ip;
   reg                 gateways_4_waitCompletion;
-  wire                when_PlicGateway_l21_4;
+  wire                when_PlicGateway_l21_3;
   wire       [1:0]    gateways_5_priority;
   reg                 gateways_5_ip;
   reg                 gateways_5_waitCompletion;
-  wire                when_PlicGateway_l21_5;
+  wire                when_PlicGateway_l21_4;
   wire       [1:0]    gateways_6_priority;
   reg                 gateways_6_ip;
   reg                 gateways_6_waitCompletion;
-  wire                when_PlicGateway_l21_6;
+  wire                when_PlicGateway_l21_5;
   wire       [1:0]    gateways_7_priority;
   reg                 gateways_7_ip;
   reg                 gateways_7_waitCompletion;
-  wire                when_PlicGateway_l21_7;
+  wire                when_PlicGateway_l21_6;
   wire       [1:0]    gateways_8_priority;
   reg                 gateways_8_ip;
   reg                 gateways_8_waitCompletion;
-  wire                when_PlicGateway_l21_8;
+  wire                when_PlicGateway_l21_7;
   wire       [1:0]    gateways_9_priority;
   reg                 gateways_9_ip;
   reg                 gateways_9_waitCompletion;
-  wire                when_PlicGateway_l21_9;
+  wire                when_PlicGateway_l21_8;
   wire       [1:0]    gateways_10_priority;
   reg                 gateways_10_ip;
   reg                 gateways_10_waitCompletion;
-  wire                when_PlicGateway_l21_10;
+  wire                when_PlicGateway_l21_9;
   wire       [1:0]    gateways_11_priority;
   reg                 gateways_11_ip;
   reg                 gateways_11_waitCompletion;
-  wire                when_PlicGateway_l21_11;
+  wire                when_PlicGateway_l21_10;
   wire       [1:0]    gateways_12_priority;
   reg                 gateways_12_ip;
   reg                 gateways_12_waitCompletion;
-  wire                when_PlicGateway_l21_12;
+  wire                when_PlicGateway_l21_11;
   wire       [1:0]    gateways_13_priority;
   reg                 gateways_13_ip;
   reg                 gateways_13_waitCompletion;
-  wire                when_PlicGateway_l21_13;
+  wire                when_PlicGateway_l21_12;
   wire       [1:0]    gateways_14_priority;
   reg                 gateways_14_ip;
   reg                 gateways_14_waitCompletion;
-  wire                when_PlicGateway_l21_14;
+  wire                when_PlicGateway_l21_13;
   wire       [1:0]    gateways_15_priority;
   reg                 gateways_15_ip;
   reg                 gateways_15_waitCompletion;
-  wire                when_PlicGateway_l21_15;
+  wire                when_PlicGateway_l21_14;
   wire       [1:0]    gateways_16_priority;
   reg                 gateways_16_ip;
   reg                 gateways_16_waitCompletion;
-  wire                when_PlicGateway_l21_16;
+  wire                when_PlicGateway_l21_15;
   wire       [1:0]    gateways_17_priority;
   reg                 gateways_17_ip;
   reg                 gateways_17_waitCompletion;
-  wire                when_PlicGateway_l21_17;
+  wire                when_PlicGateway_l21_16;
   wire       [1:0]    gateways_18_priority;
   reg                 gateways_18_ip;
   reg                 gateways_18_waitCompletion;
-  wire                when_PlicGateway_l21_18;
+  wire                when_PlicGateway_l21_17;
   wire       [1:0]    gateways_19_priority;
   reg                 gateways_19_ip;
   reg                 gateways_19_waitCompletion;
-  wire                when_PlicGateway_l21_19;
+  wire                when_PlicGateway_l21_18;
   wire       [1:0]    gateways_20_priority;
   reg                 gateways_20_ip;
   reg                 gateways_20_waitCompletion;
-  wire                when_PlicGateway_l21_20;
+  wire                when_PlicGateway_l21_19;
   wire       [1:0]    gateways_21_priority;
   reg                 gateways_21_ip;
   reg                 gateways_21_waitCompletion;
-  wire                when_PlicGateway_l21_21;
+  wire                when_PlicGateway_l21_20;
   wire       [1:0]    gateways_22_priority;
   reg                 gateways_22_ip;
   reg                 gateways_22_waitCompletion;
-  wire                when_PlicGateway_l21_22;
+  wire                when_PlicGateway_l21_21;
   wire       [1:0]    gateways_23_priority;
   reg                 gateways_23_ip;
   reg                 gateways_23_waitCompletion;
-  wire                when_PlicGateway_l21_23;
+  wire                when_PlicGateway_l21_22;
   wire       [1:0]    gateways_24_priority;
   reg                 gateways_24_ip;
   reg                 gateways_24_waitCompletion;
-  wire                when_PlicGateway_l21_24;
+  wire                when_PlicGateway_l21_23;
   wire       [1:0]    gateways_25_priority;
   reg                 gateways_25_ip;
   reg                 gateways_25_waitCompletion;
-  wire                when_PlicGateway_l21_25;
+  wire                when_PlicGateway_l21_24;
   wire       [1:0]    gateways_26_priority;
   reg                 gateways_26_ip;
   reg                 gateways_26_waitCompletion;
-  wire                when_PlicGateway_l21_26;
+  wire                when_PlicGateway_l21_25;
   wire       [1:0]    gateways_27_priority;
   reg                 gateways_27_ip;
   reg                 gateways_27_waitCompletion;
-  wire                when_PlicGateway_l21_27;
+  wire                when_PlicGateway_l21_26;
   wire       [1:0]    gateways_28_priority;
   reg                 gateways_28_ip;
   reg                 gateways_28_waitCompletion;
-  wire                when_PlicGateway_l21_28;
+  wire                when_PlicGateway_l21_27;
   wire       [1:0]    gateways_29_priority;
   reg                 gateways_29_ip;
   reg                 gateways_29_waitCompletion;
-  wire                when_PlicGateway_l21_29;
+  wire                when_PlicGateway_l21_28;
   wire       [1:0]    gateways_30_priority;
   reg                 gateways_30_ip;
   reg                 gateways_30_waitCompletion;
-  wire                when_PlicGateway_l21_30;
+  wire                when_PlicGateway_l21_29;
   wire                targets_0_ie_0;
   wire                targets_0_ie_1;
   wire                targets_0_ie_2;
@@ -6129,7 +6132,7 @@ module TilelinkPlic (
 
   assign _zz_gateways_0_ip = io_sources[0];
   assign _zz_gateways_1_ip = io_sources[1];
-  assign _zz_gateways_2_ip = io_sources[2];
+  assign _zz_gateways_2_rise = io_sources[2];
   assign _zz_gateways_3_ip = io_sources[3];
   assign _zz_gateways_4_ip = io_sources[4];
   assign _zz_gateways_5_ip = io_sources[5];
@@ -6160,35 +6163,36 @@ module TilelinkPlic (
   assign _zz_gateways_30_ip = io_sources[30];
   assign when_PlicGateway_l21 = (! gateways_0_waitCompletion);
   assign when_PlicGateway_l21_1 = (! gateways_1_waitCompletion);
-  assign when_PlicGateway_l21_2 = (! gateways_2_waitCompletion);
-  assign when_PlicGateway_l21_3 = (! gateways_3_waitCompletion);
-  assign when_PlicGateway_l21_4 = (! gateways_4_waitCompletion);
-  assign when_PlicGateway_l21_5 = (! gateways_5_waitCompletion);
-  assign when_PlicGateway_l21_6 = (! gateways_6_waitCompletion);
-  assign when_PlicGateway_l21_7 = (! gateways_7_waitCompletion);
-  assign when_PlicGateway_l21_8 = (! gateways_8_waitCompletion);
-  assign when_PlicGateway_l21_9 = (! gateways_9_waitCompletion);
-  assign when_PlicGateway_l21_10 = (! gateways_10_waitCompletion);
-  assign when_PlicGateway_l21_11 = (! gateways_11_waitCompletion);
-  assign when_PlicGateway_l21_12 = (! gateways_12_waitCompletion);
-  assign when_PlicGateway_l21_13 = (! gateways_13_waitCompletion);
-  assign when_PlicGateway_l21_14 = (! gateways_14_waitCompletion);
-  assign when_PlicGateway_l21_15 = (! gateways_15_waitCompletion);
-  assign when_PlicGateway_l21_16 = (! gateways_16_waitCompletion);
-  assign when_PlicGateway_l21_17 = (! gateways_17_waitCompletion);
-  assign when_PlicGateway_l21_18 = (! gateways_18_waitCompletion);
-  assign when_PlicGateway_l21_19 = (! gateways_19_waitCompletion);
-  assign when_PlicGateway_l21_20 = (! gateways_20_waitCompletion);
-  assign when_PlicGateway_l21_21 = (! gateways_21_waitCompletion);
-  assign when_PlicGateway_l21_22 = (! gateways_22_waitCompletion);
-  assign when_PlicGateway_l21_23 = (! gateways_23_waitCompletion);
-  assign when_PlicGateway_l21_24 = (! gateways_24_waitCompletion);
-  assign when_PlicGateway_l21_25 = (! gateways_25_waitCompletion);
-  assign when_PlicGateway_l21_26 = (! gateways_26_waitCompletion);
-  assign when_PlicGateway_l21_27 = (! gateways_27_waitCompletion);
-  assign when_PlicGateway_l21_28 = (! gateways_28_waitCompletion);
-  assign when_PlicGateway_l21_29 = (! gateways_29_waitCompletion);
-  assign when_PlicGateway_l21_30 = (! gateways_30_waitCompletion);
+  assign gateways_2_rise = (_zz_gateways_2_rise && (! _zz_gateways_2_rise_1));
+  assign when_PlicEdge_l30 = ((! gateways_2_waitCompletion) && (gateways_2_pending || gateways_2_rise));
+  assign when_PlicGateway_l21_2 = (! gateways_3_waitCompletion);
+  assign when_PlicGateway_l21_3 = (! gateways_4_waitCompletion);
+  assign when_PlicGateway_l21_4 = (! gateways_5_waitCompletion);
+  assign when_PlicGateway_l21_5 = (! gateways_6_waitCompletion);
+  assign when_PlicGateway_l21_6 = (! gateways_7_waitCompletion);
+  assign when_PlicGateway_l21_7 = (! gateways_8_waitCompletion);
+  assign when_PlicGateway_l21_8 = (! gateways_9_waitCompletion);
+  assign when_PlicGateway_l21_9 = (! gateways_10_waitCompletion);
+  assign when_PlicGateway_l21_10 = (! gateways_11_waitCompletion);
+  assign when_PlicGateway_l21_11 = (! gateways_12_waitCompletion);
+  assign when_PlicGateway_l21_12 = (! gateways_13_waitCompletion);
+  assign when_PlicGateway_l21_13 = (! gateways_14_waitCompletion);
+  assign when_PlicGateway_l21_14 = (! gateways_15_waitCompletion);
+  assign when_PlicGateway_l21_15 = (! gateways_16_waitCompletion);
+  assign when_PlicGateway_l21_16 = (! gateways_17_waitCompletion);
+  assign when_PlicGateway_l21_17 = (! gateways_18_waitCompletion);
+  assign when_PlicGateway_l21_18 = (! gateways_19_waitCompletion);
+  assign when_PlicGateway_l21_19 = (! gateways_20_waitCompletion);
+  assign when_PlicGateway_l21_20 = (! gateways_21_waitCompletion);
+  assign when_PlicGateway_l21_21 = (! gateways_22_waitCompletion);
+  assign when_PlicGateway_l21_22 = (! gateways_23_waitCompletion);
+  assign when_PlicGateway_l21_23 = (! gateways_24_waitCompletion);
+  assign when_PlicGateway_l21_24 = (! gateways_25_waitCompletion);
+  assign when_PlicGateway_l21_25 = (! gateways_26_waitCompletion);
+  assign when_PlicGateway_l21_26 = (! gateways_27_waitCompletion);
+  assign when_PlicGateway_l21_27 = (! gateways_28_waitCompletion);
+  assign when_PlicGateway_l21_28 = (! gateways_29_waitCompletion);
+  assign when_PlicGateway_l21_29 = (! gateways_30_waitCompletion);
   assign targets_0_requests_0_priority = 2'b00;
   assign targets_0_requests_0_id = 5'h0;
   assign targets_0_requests_0_valid = 1'b1;
@@ -7046,6 +7050,8 @@ module TilelinkPlic (
       gateways_1_waitCompletion <= 1'b0;
       gateways_2_ip <= 1'b0;
       gateways_2_waitCompletion <= 1'b0;
+      gateways_2_pending <= 1'b0;
+      _zz_gateways_2_rise_1 <= 1'b0;
       gateways_3_ip <= 1'b0;
       gateways_3_waitCompletion <= 1'b0;
       gateways_4_ip <= 1'b0;
@@ -7208,119 +7214,125 @@ module TilelinkPlic (
         gateways_1_ip <= _zz_gateways_1_ip;
         gateways_1_waitCompletion <= _zz_gateways_1_ip;
       end
-      if(when_PlicGateway_l21_2) begin
-        gateways_2_ip <= _zz_gateways_2_ip;
-        gateways_2_waitCompletion <= _zz_gateways_2_ip;
+      _zz_gateways_2_rise_1 <= _zz_gateways_2_rise;
+      if(when_PlicEdge_l30) begin
+        gateways_2_ip <= 1'b1;
+        gateways_2_waitCompletion <= 1'b1;
+        gateways_2_pending <= 1'b0;
+      end else begin
+        if(gateways_2_rise) begin
+          gateways_2_pending <= 1'b1;
+        end
       end
-      if(when_PlicGateway_l21_3) begin
+      if(when_PlicGateway_l21_2) begin
         gateways_3_ip <= _zz_gateways_3_ip;
         gateways_3_waitCompletion <= _zz_gateways_3_ip;
       end
-      if(when_PlicGateway_l21_4) begin
+      if(when_PlicGateway_l21_3) begin
         gateways_4_ip <= _zz_gateways_4_ip;
         gateways_4_waitCompletion <= _zz_gateways_4_ip;
       end
-      if(when_PlicGateway_l21_5) begin
+      if(when_PlicGateway_l21_4) begin
         gateways_5_ip <= _zz_gateways_5_ip;
         gateways_5_waitCompletion <= _zz_gateways_5_ip;
       end
-      if(when_PlicGateway_l21_6) begin
+      if(when_PlicGateway_l21_5) begin
         gateways_6_ip <= _zz_gateways_6_ip;
         gateways_6_waitCompletion <= _zz_gateways_6_ip;
       end
-      if(when_PlicGateway_l21_7) begin
+      if(when_PlicGateway_l21_6) begin
         gateways_7_ip <= _zz_gateways_7_ip;
         gateways_7_waitCompletion <= _zz_gateways_7_ip;
       end
-      if(when_PlicGateway_l21_8) begin
+      if(when_PlicGateway_l21_7) begin
         gateways_8_ip <= _zz_gateways_8_ip;
         gateways_8_waitCompletion <= _zz_gateways_8_ip;
       end
-      if(when_PlicGateway_l21_9) begin
+      if(when_PlicGateway_l21_8) begin
         gateways_9_ip <= _zz_gateways_9_ip;
         gateways_9_waitCompletion <= _zz_gateways_9_ip;
       end
-      if(when_PlicGateway_l21_10) begin
+      if(when_PlicGateway_l21_9) begin
         gateways_10_ip <= _zz_gateways_10_ip;
         gateways_10_waitCompletion <= _zz_gateways_10_ip;
       end
-      if(when_PlicGateway_l21_11) begin
+      if(when_PlicGateway_l21_10) begin
         gateways_11_ip <= _zz_gateways_11_ip;
         gateways_11_waitCompletion <= _zz_gateways_11_ip;
       end
-      if(when_PlicGateway_l21_12) begin
+      if(when_PlicGateway_l21_11) begin
         gateways_12_ip <= _zz_gateways_12_ip;
         gateways_12_waitCompletion <= _zz_gateways_12_ip;
       end
-      if(when_PlicGateway_l21_13) begin
+      if(when_PlicGateway_l21_12) begin
         gateways_13_ip <= _zz_gateways_13_ip;
         gateways_13_waitCompletion <= _zz_gateways_13_ip;
       end
-      if(when_PlicGateway_l21_14) begin
+      if(when_PlicGateway_l21_13) begin
         gateways_14_ip <= _zz_gateways_14_ip;
         gateways_14_waitCompletion <= _zz_gateways_14_ip;
       end
-      if(when_PlicGateway_l21_15) begin
+      if(when_PlicGateway_l21_14) begin
         gateways_15_ip <= _zz_gateways_15_ip;
         gateways_15_waitCompletion <= _zz_gateways_15_ip;
       end
-      if(when_PlicGateway_l21_16) begin
+      if(when_PlicGateway_l21_15) begin
         gateways_16_ip <= _zz_gateways_16_ip;
         gateways_16_waitCompletion <= _zz_gateways_16_ip;
       end
-      if(when_PlicGateway_l21_17) begin
+      if(when_PlicGateway_l21_16) begin
         gateways_17_ip <= _zz_gateways_17_ip;
         gateways_17_waitCompletion <= _zz_gateways_17_ip;
       end
-      if(when_PlicGateway_l21_18) begin
+      if(when_PlicGateway_l21_17) begin
         gateways_18_ip <= _zz_gateways_18_ip;
         gateways_18_waitCompletion <= _zz_gateways_18_ip;
       end
-      if(when_PlicGateway_l21_19) begin
+      if(when_PlicGateway_l21_18) begin
         gateways_19_ip <= _zz_gateways_19_ip;
         gateways_19_waitCompletion <= _zz_gateways_19_ip;
       end
-      if(when_PlicGateway_l21_20) begin
+      if(when_PlicGateway_l21_19) begin
         gateways_20_ip <= _zz_gateways_20_ip;
         gateways_20_waitCompletion <= _zz_gateways_20_ip;
       end
-      if(when_PlicGateway_l21_21) begin
+      if(when_PlicGateway_l21_20) begin
         gateways_21_ip <= _zz_gateways_21_ip;
         gateways_21_waitCompletion <= _zz_gateways_21_ip;
       end
-      if(when_PlicGateway_l21_22) begin
+      if(when_PlicGateway_l21_21) begin
         gateways_22_ip <= _zz_gateways_22_ip;
         gateways_22_waitCompletion <= _zz_gateways_22_ip;
       end
-      if(when_PlicGateway_l21_23) begin
+      if(when_PlicGateway_l21_22) begin
         gateways_23_ip <= _zz_gateways_23_ip;
         gateways_23_waitCompletion <= _zz_gateways_23_ip;
       end
-      if(when_PlicGateway_l21_24) begin
+      if(when_PlicGateway_l21_23) begin
         gateways_24_ip <= _zz_gateways_24_ip;
         gateways_24_waitCompletion <= _zz_gateways_24_ip;
       end
-      if(when_PlicGateway_l21_25) begin
+      if(when_PlicGateway_l21_24) begin
         gateways_25_ip <= _zz_gateways_25_ip;
         gateways_25_waitCompletion <= _zz_gateways_25_ip;
       end
-      if(when_PlicGateway_l21_26) begin
+      if(when_PlicGateway_l21_25) begin
         gateways_26_ip <= _zz_gateways_26_ip;
         gateways_26_waitCompletion <= _zz_gateways_26_ip;
       end
-      if(when_PlicGateway_l21_27) begin
+      if(when_PlicGateway_l21_26) begin
         gateways_27_ip <= _zz_gateways_27_ip;
         gateways_27_waitCompletion <= _zz_gateways_27_ip;
       end
-      if(when_PlicGateway_l21_28) begin
+      if(when_PlicGateway_l21_27) begin
         gateways_28_ip <= _zz_gateways_28_ip;
         gateways_28_waitCompletion <= _zz_gateways_28_ip;
       end
-      if(when_PlicGateway_l21_29) begin
+      if(when_PlicGateway_l21_28) begin
         gateways_29_ip <= _zz_gateways_29_ip;
         gateways_29_waitCompletion <= _zz_gateways_29_ip;
       end
-      if(when_PlicGateway_l21_30) begin
+      if(when_PlicGateway_l21_29) begin
         gateways_30_ip <= _zz_gateways_30_ip;
         gateways_30_waitCompletion <= _zz_gateways_30_ip;
       end

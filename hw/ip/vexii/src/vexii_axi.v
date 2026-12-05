@@ -19,13 +19,23 @@
 //   (sideband hint) is not exported.
 // - m_axi_periph (AXI4-Lite, 32-bit): pBus, boot ROM and peripherals
 //   (0x0000_0000 and 0x9000_0000..0x9FFF_FFFF).
-// - irq[31:1]: active-high external interrupts, irq[n] is PLIC source n
-//   (PLIC source 0 does not exist, port bit 0 is tied to 0). The PLIC
-//   of VexiiRiscv has level gateways only (PlicGatewayActiveHigh): a pulse
-//   that arrives between claim and complete is lost (shown by
-//   'make -C hw/sim test-plic-lite'). Interrupt sources must therefore be
-//   level-sensitive (e.g. AXI UART16550 ip2intc_irpt), and the interface
-//   declares SENSITIVITY LEVEL_HIGH.
+// - irq[31:1]: active-high level interrupts, irq[n] is PLIC source n
+//   (PLIC source 0 does not exist, port bit 0 is tied to 0). Sources
+//   on level gateways (PlicGatewayActiveHigh) are ignored between claim
+//   and complete, so a pulse arriving then is lost (shown by
+//   'make -C hw/sim test-plic-lite'): the interface declares
+//   SENSITIVITY LEVEL_HIGH (e.g. AXI UART16550 ip2intc_irpt).
+// - irq_edge[31:1]: rising edge interrupts, irq_edge[n] is PLIC source n.
+//   Only the sources listed in gen.args (--plic-edge-sources, patch
+//   0001-plic-edge-sources) have rising edge gateways, which remember an
+//   edge that arrives between claim and complete and raise it again after
+//   the completion (e.g. AXI Ethernet Lite ip2intc_irpt, a one cycle
+//   pulse). The interface declares SENSITIVITY EDGE_RISING.
+//   Both ports are ORed per bit into the PLIC sources; the block design
+//   hook (bd/bd.tcl) checks that every driven bit of irq is a level
+//   source on a level gateway and every driven bit of irq_edge an edge
+//   source on an edge gateway (IP parameter PLIC_EDGE_SOURCES, taken from
+//   the SocGen command line in rtl/VexiiArty.gen.txt when packaging).
 // - The debug[7:0] output of the netlist is left unconnected.
 //-----------------------------------------------------------------
 `timescale 1ns / 1ps
@@ -43,6 +53,9 @@ module vexii_axi
     ,(* X_INTERFACE_INFO = "xilinx.com:signal:interrupt:1.0 irq INTERRUPT" *)
      (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME irq, SENSITIVITY LEVEL_HIGH" *)
      input  wire [31:1] irq
+    ,(* X_INTERFACE_INFO = "xilinx.com:signal:interrupt:1.0 irq_edge INTERRUPT" *)
+     (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME irq_edge, SENSITIVITY EDGE_RISING" *)
+     input  wire [31:1] irq_edge
 
     // Memory master (AXI4) -> MIG
     ,(* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi_mem AWID" *)
@@ -223,7 +236,7 @@ VexiiArty u_core
 (
      .litex_clk                          (aclk)
     ,.litex_reset                        (litex_reset)
-    ,.peripheral_externalInterrupts_port ({irq, 1'b0})
+    ,.peripheral_externalInterrupts_port ({irq | irq_edge, 1'b0})
 
     ,.mBus_awvalid   (m_axi_mem_awvalid)
     ,.mBus_awready   (m_axi_mem_awready)

@@ -13,6 +13,10 @@
 .equ SIM_RXBYTE,    0x10
 .equ SIM_IRQLVL,    0x14
 .equ SIM_UARTIRQ,   0x18
+.equ SIM_EDGE,      0x1C            /* W: 1-cycle pulse on irq_edge[31:1]; R: pulses */
+.equ SIM_EDGELVL,   0x20            /* W: level of irq_edge[31:1] */
+.equ SIM_EDGESCHED, 0x24            /* W: pulse after <value> cycles; R: its cycle */
+.equ SIM_EDGEMASK,  0x28            /* W: irq_edge mask of the scheduled pulse */
 .equ CLINT_BASE,    0xF0010000
 .equ MTIMECMP,      0xF0014000      /* hart 0, lo at +0, hi at +4 */
 .equ MTIME,         0xF001BFF8      /* lo at +0, hi at +4 */

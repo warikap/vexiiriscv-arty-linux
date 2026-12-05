@@ -1,0 +1,173 @@
+diff --git a/src/main/scala/vexiiriscv/soc/litex/PlicEdge.scala b/src/main/scala/vexiiriscv/soc/litex/PlicEdge.scala
+new file mode 100644
+index 00000000..0a1fd4ed
+--- /dev/null
++++ b/src/main/scala/vexiiriscv/soc/litex/PlicEdge.scala
+@@ -0,0 +1,133 @@
++package vexiiriscv.soc.litex
++
++import spinal.core._
++import spinal.core.fiber._
++import spinal.lib._
++import spinal.lib.bus
++import spinal.lib.misc._
++import spinal.lib.misc.plic._
++
++import scala.collection.Seq
++import scala.collection.mutable.ArrayBuffer
++
++/**
++ * Rising edge PLIC gateway (RISC-V PLIC specification, edge-triggered sources).
++ *
++ * The level gateway of SpinalHDL (PlicGatewayActiveHigh) ignores its source
++ * while a request is in service (between claim and completion), so a one
++ * cycle pulse arriving in that window is lost. Here a rising edge of the
++ * source is remembered in a one bit 'pending' register when the gateway is
++ * busy, and forwarded as a new request as soon as the completion arrives.
++ * Several edges during one service window collapse into one request (the
++ * handler is expected to process every completed event of the device).
++ */
++case class PlicGatewayRisingEdge(source : Bool, override val id : Int, priorityWidth : Int) extends PlicGateway(id = id, priorityWidth = priorityWidth){
++  val ip = RegInit(False)
++  val waitCompletion = RegInit(False)
++  val pending = RegInit(False)
++  val rise = source.rise(False)
++
++  when(!waitCompletion && (pending || rise)) {
++    ip := True
++    waitCompletion := True
++    pending := False
++  } elsewhen(rise) {
++    pending := True
++  }
++
++  override def doClaim(): Unit = ip := False
++  override def doCompletion(): Unit = waitCompletion := False
++  override def driveFrom(bus: spinal.lib.bus.misc.BusSlaveFactory, offset: Int): Unit = {}
++}
++
++/**
++ * Tilelink PLIC like spinal.lib.misc.plic.TilelinkPlic (same register map,
++ * PlicMapping.sifive, 2 bit priorities), with rising edge gateways for the
++ * source ids in edgeIds and level gateways (PlicGatewayActiveHigh) for all
++ * other sources. With an empty edgeIds it is equivalent to TilelinkPlic.
++ */
++class TilelinkPlicEdge(p : bus.tilelink.BusParameter,
++                       sourceIds : Seq[Int],
++                       targetIds : Seq[Int],
++                       edgeIds : Seq[Int]) extends Component{
++  val priorityWidth = 2
++  val plicMapping = PlicMapping.sifive
++
++  val io = new Bundle {
++    val bus = slave(new spinal.lib.bus.tilelink.Bus(p))
++    val sources = in Bits (sourceIds.size bits)
++    val targets = out Bits (targetIds.size bits)
++  }
++
++  val gateways = (for ((source, id) <- (io.sources.asBools, sourceIds).zipped) yield {
++    val g : PlicGateway = if (edgeIds.contains(id))
++      PlicGatewayRisingEdge(source = source, id = id, priorityWidth = priorityWidth)
++    else
++      PlicGatewayActiveHigh(source = source, id = id, priorityWidth = priorityWidth)
++    g
++  }).toSeq
++
++  val targets = for (i <- targetIds) yield PlicTarget(
++    id = i,
++    gateways = gateways,
++    priorityWidth = priorityWidth
++  )
++
++  io.targets := targets.map(_.iep).asBits
++
++  val factory = new spinal.lib.bus.tilelink.SlaveFactory(io.bus, false)
++  val mapping = PlicMapper(factory, plicMapping)(
++    gateways = gateways,
++    targets = targets
++  )
++}
++
++/**
++ * Fiber of TilelinkPlicEdge, a copy of spinal.lib.misc.plic.TilelinkPlicFiber
++ * with the list of rising edge source ids (SocGen --plic-edge-sources).
++ * Interrupt slaves are still created with the level mode (the interface of
++ * the SoC does not change); the gateway type depends on the id only.
++ */
++case class TilelinkPlicEdgeFiber(edgeIds : Seq[Int]) extends Area with InterruptCtrlFiber{
++  val node = bus.tilelink.fabric.Node.slave()
++
++  case class TargetSpec(node : InterruptNode, id : Int)
++  case class GatewaySpec(node: InterruptNode, id: Int)
++
++  val targetsSpecs = ArrayBuffer[TargetSpec]()
++  val gatewaySpecs = ArrayBuffer[GatewaySpec]()
++
++  override def defaultInterruptMode = LEVEL_HIGH
++
++  override def createInterruptMaster(id : Int) : InterruptNode = {
++    val spec = node.clockDomain on TargetSpec(InterruptNode.master(), id)
++    targetsSpecs += spec
++    spec.node
++  }
++
++  override def createInterruptSlave(id: Int, mode: InterruptMode) : InterruptNode = {
++    require(mode == LEVEL_HIGH, "PLIC only support level high interrupt")
++
++    val spec = node.clockDomain on GatewaySpec(InterruptNode.slave(), id)
++    gatewaySpecs += spec
++    spec.node
++  }
++
++  val thread = Fiber build new Area{
++    lock.await()
++
++    node.m2s.supported.load(TilelinkPlic.getTilelinkSupport(node.m2s.proposed))
++    node.s2m.none()
++
++    val logic = new TilelinkPlicEdge(
++      node.bus.p,
++      gatewaySpecs.map(_.id),
++      targetsSpecs.map(_.id),
++      edgeIds
++    )
++
++    logic.io.bus <> node.bus
++    (logic.io.sources.asBools, gatewaySpecs).zipped.foreach(_ := _.node.flag)
++    (targetsSpecs, logic.io.targets.asBools).zipped.foreach(_.node.flag := _)
++  }
++}
+diff --git a/src/main/scala/vexiiriscv/soc/litex/Soc.scala b/src/main/scala/vexiiriscv/soc/litex/Soc.scala
+index 704a22dd..fa265b49 100644
+--- a/src/main/scala/vexiiriscv/soc/litex/Soc.scala
++++ b/src/main/scala/vexiiriscv/soc/litex/Soc.scala
+@@ -90,6 +90,8 @@ class SocConfig(){
+   val macSg = ArrayBuffer[MacSgFiberSpec]()
+   var withCpuCd = false
+   var withAPlic = false
++  // PLIC source ids with rising edge gateways (--plic-edge-sources), see PlicEdge.scala
++  var plicEdgeSources = Seq[Int]()
+   var axiLiteForce32 = true
+   var deviceMapping = mutable.LinkedHashMap[String, BigInt](
+     "clint"   -> 0xF0010000l,
+@@ -124,6 +126,10 @@ class SocConfig(){
+     opt[Unit]("with-jtag-instruction") action { (v, c) => withJtagInstruction = true; vexiiParam.privParam.withDebug = true }
+     opt[Unit]("with-debug-probe-pc0") text("Allows to profile the CPU via JTAG. See ElfMapper.") action { (v, c) => withDebugProbePc0 = true }
+     opt[Unit]("with-aplic") action { (v, c) => withAPlic = true }
++    opt[Seq[Int]]("plic-edge-sources") text("PLIC source ids (1..31) with rising edge gateways, e.g. 3 or 3,5") action { (v, c) =>
++      assert(v.forall(id => id >= 1 && id <= 31), "--plic-edge-sources: ids must be in 1..31")
++      plicEdgeSources = v
++    }
+     opt[Unit]("with-axilite-xlen") action { (v, c) => axiLiteForce32 = false }
+     opt[Map[String, BigInt]]("device-region").unbounded() action { (v, c) => deviceMapping ++= v }
+     opt[Seq[String]]("memory-region").unbounded() action { (v, c) =>
+@@ -324,7 +330,8 @@ class Soc(c : SocConfig) extends Component {
+       }
+ 
+       val plic = !withAPlic generate new Area {
+-        val intc = new TilelinkPlicFiber()
++        // level gateways, except the --plic-edge-sources ids (rising edge gateways)
++        val intc = new TilelinkPlicEdgeFiber(plicEdgeSources)
+         intc.node at deviceMapping("plic") of bus
+ 
+         for (vexii <- vexiis) {

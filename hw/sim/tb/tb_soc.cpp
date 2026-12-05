@@ -26,6 +26,12 @@
 //   +0x10 W  push a byte into the UART RX FIFO (as if received on the line)
 //   +0x14 W  level of irq[31:2] (bits 31:2 of the value)
 //   +0x18 R  number of UART interrupt pulses (UART-Lite) / rising edges (16550)
+//   +0x1C W  one-cycle pulse on irq_edge[31:1] (bits 31:1 of the value), driven
+//            in the cycle after the write; R: number of pulses driven so far
+//   +0x20 W  level of irq_edge[31:1] (ORed with the pulses)
+//   +0x24 W  scheduled pulse: delay in cycles from the write (1 cycle wide,
+//            mask set by +0x28); R: cycle of the last scheduled pulse (low 32 bits)
+//   +0x28 W  irq_edge mask of the scheduled pulse (default bit 3)
 //
 // Plusargs (bus models):
 //   +jitter[=seed]       random READY stalls and response latencies on both buses
@@ -57,6 +63,11 @@
 //   +rom=<file>          ROM image (.bin, or .mem with one hex word per line)
 //   +sw=<n>              switches sw[3:0] (GPIO channel 1)
 //   +qspi_img=<file> +qspi_off=<n> +qspi_absent +qspi_byte_cycles=<n>
+//                        (default 32 = 8 bits x C_SCK_RATIO 4) +qspi_axi_cycles=<n>
+//                        (extra AXI latency of the controller, default 8)
+//   +qspi_bits=8|32      C_NUM_TRANSFER_BITS of the model (default 32)
+//   +qspi_startup_lost=<n> SCK cycles swallowed by STARTUPE2 after power-up
+//                        (default 0)
 //   +expect=<text>       repeatable, ordered; PASS when all were seen
 //   +fail_on=<text>      repeatable; FAIL as soon as the text is seen
 //   +post_cycles=<n>     cycles simulated after the last expect (default 2000)
@@ -71,6 +82,9 @@
 //   +trap_log=<file>     one line per trap / xret / MTOPI read (cycle, cause,
 //                        privilege, PC); summary always on stderr
 //   +probe_max=<n>       limit of detailed lines in the trap log (default 100000)
+//   PLIC source 3 edge gateway monitor (E7.1b): state ip / waitCompletion /
+//   pending of the rising edge gateway around every irq_edge[3] pulse, a check
+//   that no pulse is lost, summary 'plic gw3:' on stderr (only with pulses)
 //
 // Protocol checks on the masters (always on): VALID held until READY with a
 // stable payload (AR/AW/W on both buses), W beat count vs AWLEN and WLAST,
@@ -464,6 +478,9 @@ static AxiQspi g_qspi;
 static bool g_qspi_absent = false;
 static uint64_t g_qspi_axi_cycles = 8;
 static bool in_qspi(uint32_t a) { return !g_qspi_absent && a - QSPI_BASE < 0x10000; }
+// pBus accesses to the QSPI window, counted also when the controller is absent
+static uint64_t g_qspi_win_rd = 0, g_qspi_win_wr = 0;
+static bool in_qspi_win(uint32_t a) { return a - QSPI_BASE < 0x10000; }
 
 // ---------------------------------------------------------------------------
 // Testbench control
@@ -471,12 +488,18 @@ static bool in_qspi(uint32_t a) { return !g_qspi_absent && a - QSPI_BASE < 0x100
 static bool g_finish = false;
 static uint32_t g_finish_code = 0;
 static uint32_t g_irq_level = 0;      // irq[31:2] from simctl
+// irq_edge[31:1] (E7.1b): requested one-cycle pulse, level, scheduled pulse
+static uint32_t g_edge_req = 0, g_edge_level = 0, g_edge_sched_mask = 1u << 3;
+static uint64_t g_edge_sched_at = 0, g_edge_sched_last = 0, g_edge_pulses = 0;
+static uint32_t g_edge_now = 0;       // irq_edge[31:1] (port bits << 1) driven in this cycle
 
 static uint32_t simctl_read(uint32_t off)
 {
     switch (off & 0xFC) {
     case 0x08: return (uint32_t)g_cycle;
     case 0x18: return (uint32_t)(g_use16550 ? g_u16.irq_rises : g_uart.irq_pulses);
+    case 0x1C: return (uint32_t)g_edge_pulses;
+    case 0x24: return (uint32_t)g_edge_sched_last;
     default: return 0;
     }
 }
@@ -492,6 +515,13 @@ static void simctl_write(uint32_t off, uint32_t v)
         if ((v & ~3u) != g_irq_level) TBLOG("simctl: irq[31:2] level = 0x%08x", v & ~3u);
         g_irq_level = v & ~3u;
         break;
+    case 0x1C: g_edge_req |= v & ~1u; break;
+    case 0x20:
+        if ((v & ~1u) != g_edge_level) TBLOG("simctl: irq_edge level = 0x%08x", v & ~1u);
+        g_edge_level = v & ~1u;
+        break;
+    case 0x24: g_edge_sched_at = g_cycle + (v ? v : 1); break;
+    case 0x28: g_edge_sched_mask = v & ~1u; break;
     default: break;
     }
 }
@@ -511,6 +541,7 @@ static uint32_t pbus_read(uint32_t addr, int &resp)
 {
     resp = 0;
     uint32_t a = addr & ~3u;
+    if (in_qspi_win(a)) g_qspi_win_rd++;
     if (a - ROM_BASE < ROM_SIZE) { uint32_t v; memcpy(&v, &g_rom[a - ROM_BASE], 4); return v; }
     if (a - UART_BASE < 0x10000 && g_use16550)
         return (a - UART_BASE) - 0x1000 < 0x20 ? g_u16.read(((a - UART_BASE) - 0x1000) >> 2) : 0;
@@ -527,6 +558,7 @@ static uint32_t pbus_read(uint32_t addr, int &resp)
 static int pbus_write(uint32_t addr, uint32_t data, uint8_t strb)
 {
     uint32_t a = addr & ~3u;
+    if (in_qspi_win(a)) g_qspi_win_wr++;
     if (a - ROM_BASE < ROM_SIZE) {
         for (int i = 0; i < 4; i++) if (strb & (1 << i)) g_rom[a - ROM_BASE + i] = data >> (8 * i);
         g_rom_writes++;
@@ -834,7 +866,8 @@ struct RxFeeder {
     bool auto_rate = false;               // cycles follow the UART line settings
     uint64_t rate_min = ~0ull, rate_max = 0;   // byte intervals used (rate limited mode)
     size_t cur = 0;                       // cursor in g_con
-    enum { WAIT_PROMPT, SEND_HDR, WAIT_K, SEND_PAYLOAD, WAIT_DOT, WAIT_RESULT, SEND_REST, DONE } st = WAIT_PROMPT;
+    enum { WAIT_PROMPT, SEND_HDR, WAIT_K, SEND_PAYLOAD, WAIT_DOT, WAIT_RESULT, WAIT_SEGLINE, SEND_REST, DONE } st = WAIT_PROMPT;
+    bool cont = false;                    // current frame: entry 0xFFFFFFFF (more frames follow)
     size_t frame_start = 0, frame_end = 0, block_sent = 0;
     int frames = 0, frames_ok = 0, frames_err = 0;
     int oe_frame = -1; size_t oe_byte = 0;   // +rx_oe_at=<frame>:<payload byte>
@@ -871,6 +904,19 @@ struct RxFeeder {
         }
         return true;
     }
+    // start sending the frame at frame_start (header fields from the data)
+    void begin_frame() {
+        if (frame_start + 24 > data.size()) { TBLOG("host: truncated frame"); st = DONE; return; }
+        const uint8_t *h = &data[frame_start];
+        uint32_t size = h[8] | (h[9] << 8) | (h[10] << 16) | ((uint32_t)h[11] << 24);
+        uint32_t addr = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
+        uint32_t entry = h[12] | (h[13] << 8) | (h[14] << 16) | ((uint32_t)h[15] << 24);
+        cont = entry == 0xFFFFFFFFu;
+        frame_end = std::min(data.size(), frame_start + 24 + (size_t)size);
+        TBLOG("host: frame %d load=0x%08x size=%u entry=0x%08x%s", frames, addr, size, entry, cont ? " (more follow)" : "");
+        cur = g_con.size();
+        pos = frame_start; next = std::max(next, g_cycle); st = SEND_HDR; frames++;
+    }
     void tick() {
         if (data.empty() || st == DONE) return;
         if (!proto) {
@@ -891,16 +937,7 @@ struct RxFeeder {
             }
             if (!seen(after.c_str())) return;
             if (frames > 0) TBLOG("host: prompt %llu cycles after the last RX byte", (unsigned long long)(g_cycle - last_push));
-            if (frame_start + 24 > data.size()) { TBLOG("host: truncated frame"); st = DONE; return; }
-            {
-                const uint8_t *h = &data[frame_start];
-                uint32_t size = h[8] | (h[9] << 8) | (h[10] << 16) | ((uint32_t)h[11] << 24);
-                uint32_t addr = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
-                frame_end = std::min(data.size(), frame_start + 24 + (size_t)size);
-                TBLOG("host: frame %d load=0x%08x size=%u", frames, addr, size);
-            }
-            cur = g_con.size();
-            pos = frame_start; next = g_cycle; st = SEND_HDR; frames++;
+            begin_frame();
             break;
         case SEND_HDR:
             send_byte();
@@ -936,9 +973,18 @@ struct RxFeeder {
         }
         case WAIT_RESULT:
             if (g_con.size() > cur) uart_stat(false);
-            if (seen("OK\r\n")) { TBLOG("host: OK"); frames_ok++; frame_start = frame_end; st = WAIT_PROMPT; }
+            if (seen("OK\r\n")) { TBLOG("host: OK"); frames_ok++; frame_start = frame_end; st = cont ? WAIT_SEGLINE : WAIT_PROMPT; }
             else if (seen("CRC ERR")) { TBLOG("host: CRC ERR"); frames_err++; frame_start = frame_end; st = WAIT_PROMPT; }
             else if (seen_line("E ", line)) { TBLOG("host: aborted: %s", line.c_str()); frames_err++; frame_start = frame_end; st = WAIT_PROMPT; }
+            break;
+        case WAIT_SEGLINE:
+            // non-last frame: like uart_load.py, send the next header as soon
+            // as the segment line ("..., more follow") is complete
+            if (seen_line("UART: segment ", line)) {
+                TBLOG("host: segment line \"%s\"", line.c_str());
+                if (frame_start >= data.size()) { TBLOG("host: no further frame in the data"); st = DONE; break; }
+                begin_frame();
+            } else if (seen_line("E ", line)) { TBLOG("host: aborted: %s", line.c_str()); frames_err++; st = WAIT_PROMPT; }
             break;
         case SEND_REST:
             if (pos >= frame_end) { TBLOG("host: rest of the rejected frame sent"); cur = g_con.size(); st = WAIT_PROMPT; break; }
@@ -1086,6 +1132,56 @@ struct Probe {
     }
 };
 #undef CORE
+
+// PLIC source 3 = gateway index 2 of TilelinkPlicEdge (sources 1..31 -> 0..30).
+// tick() runs after the rising edge: prev = state before the edge, cur = after.
+// (Verilator inlines TilelinkPlicEdge into VexiiArty)
+#define GW(x) (t->rootp->vexii_axi->u_core->peripheral_plic_intc_thread_logic__DOT__gateways_2_##x)
+struct PlicEdgeMon {
+    struct St { bool ip, wc, pend; };
+    St prev{false, false, false};
+    bool prev_src = false;
+    uint64_t rises = 0, free_ = 0, queued = 0, in_service = 0, merged = 0, at_completion = 0;
+    uint64_t requests = 0, from_pending = 0, claims = 0, completions = 0, lost = 0, bad_forward = 0;
+    void tick(Vvexii_axi *t) {
+        St cur{(bool)GW(ip), (bool)GW(waitCompletion), (bool)GW(pending)};
+        bool src = (g_edge_now >> 3) & 1;          // source 3 as sampled at this edge
+        if (src && !prev_src) {
+            rises++;
+            if (!prev.wc) {
+                free_++;                             // must become a request now
+                if (!(cur.ip && cur.wc)) { lost++; TBLOG("plic gw3: LOST edge (gateway free) ip=%d wc=%d", cur.ip, cur.wc); }
+            } else {
+                if (prev.pend) merged++;             // second edge in one window
+                else if (prev.ip) queued++;          // request not claimed yet
+                else in_service++;                   // between claim and complete
+                if (!prev.ip && cur.wc == false) at_completion++;
+                if (!cur.pend) { lost++; TBLOG("plic gw3: LOST edge (gateway busy) ip=%d wc=%d pend=%d", cur.ip, cur.wc, cur.pend); }
+            }
+        }
+        if (cur.ip && !prev.ip) requests++;
+        if (prev.ip && !cur.ip) claims++;
+        if (prev.wc && !cur.wc) completions++;
+        // a pending edge must be forwarded in the first cycle the gateway is free
+        if (prev.pend && !prev.wc) {
+            from_pending++;
+            if (!(cur.ip && cur.wc && !cur.pend)) { bad_forward++; TBLOG("plic gw3: pending edge not forwarded"); }
+        }
+        prev = cur;
+        prev_src = src;
+    }
+    void summary() {
+        if (!rises) return;
+        TBLOG("plic gw3: rising edges=%llu (gateway free=%llu, request not claimed=%llu, claim..complete=%llu, "
+              "in the completion cycle=%llu, merged into pending=%llu) requests=%llu (from pending=%llu) claims=%llu "
+              "completions=%llu lost=%llu bad_forward=%llu",
+              (unsigned long long)rises, (unsigned long long)free_, (unsigned long long)queued,
+              (unsigned long long)in_service, (unsigned long long)at_completion, (unsigned long long)merged,
+              (unsigned long long)requests, (unsigned long long)from_pending, (unsigned long long)claims,
+              (unsigned long long)completions, (unsigned long long)lost, (unsigned long long)bad_forward);
+    }
+};
+#undef GW
 #endif
 
 // ---------------------------------------------------------------------------
@@ -1166,6 +1262,12 @@ int main(int argc, char **argv)
     g_qspi_absent = parg_flag("qspi_absent");
     g_qspi.byte_cycles = parg_u64("qspi_byte_cycles", 32);
     g_qspi_axi_cycles = parg_u64("qspi_axi_cycles", 8);
+    g_qspi.bits = (int)parg_u64("qspi_bits", 32);
+    if (g_qspi.bits != 8 && g_qspi.bits != 32) { TBLOG("+qspi_bits must be 8 or 32"); return 1; }
+    g_qspi.startup_lost_clocks = parg_u64("qspi_startup_lost", 0);
+    TBLOG("QSPI model: %d-bit transfers, %llu cycles/byte (SCK ratio %llu), +%llu AXI cycles, STARTUPE2 lost clocks %llu",
+          g_qspi.bits, (unsigned long long)g_qspi.byte_cycles, (unsigned long long)(g_qspi.byte_cycles / 8),
+          (unsigned long long)g_qspi_axi_cycles, (unsigned long long)g_qspi.startup_lost_clocks);
     if (parg_str("qspi_img", s)) {
         uint32_t off = (uint32_t)parg_u64("qspi_off", 0x400000);
         if (!g_qspi.flash.load(read_file(s), off)) { TBLOG("QSPI image does not fit"); return 1; }
@@ -1177,13 +1279,13 @@ int main(int argc, char **argv)
     uint64_t post_cycles = parg_u64("post_cycles", 2000);
     std::vector<std::string> expects = parg_all("expect");
     std::vector<std::string> fail_on = parg_all("fail_on");
-    uint32_t chk_addr = 0;
-    std::vector<uint8_t> chk_data;
+    // +check_mem is repeatable (one region per segment of a segmented image)
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> chk;
     bool chk_on = false, chk_done = false, chk_fail = false;
-    if (parg_str("check_mem", s)) {
-        size_t c = s.find(':');
-        chk_addr = strtoul(s.substr(0, c).c_str(), nullptr, 0);
-        chk_data = read_file(s.substr(c + 1));
+    for (auto &cm : parg_all("check_mem")) {
+        size_t c = cm.find(':');
+        if (c == std::string::npos) { TBLOG("+check_mem=<addr>:<file> expected"); return 1; }
+        chk.push_back({(uint32_t)strtoul(cm.substr(0, c).c_str(), nullptr, 0), read_file(cm.substr(c + 1))});
         chk_on = true;
     }
 
@@ -1201,6 +1303,7 @@ int main(int argc, char **argv)
 #ifdef VEXII_PROBE
     Probe probe;
     probe.init();
+    PlicEdgeMon plic_edge_mon;
 #endif
     std::unique_ptr<VerilatedFstC> tfp;
     uint64_t trace_start = parg_u64("trace_start", 0);
@@ -1217,6 +1320,7 @@ int main(int argc, char **argv)
     top->aclk = 0;
     top->aresetn = 0;
     top->irq = 0;
+    top->irq_edge = 0;
     pbus.drive(top.get()); mbus.drive(top.get());
     top->eval();
 
@@ -1236,6 +1340,21 @@ int main(int argc, char **argv)
         pbus.drive(top.get());
         mbus.drive(top.get());
         top->irq = ((g_use16550 ? g_u16.irq : g_uart.intr) ? 1u : 0u) | (g_irq_level >> 1);   // port bit 0 = irq[1]
+        {   // irq_edge: pulses are consumed here, so each one is exactly one cycle wide
+            uint32_t pulse = g_edge_req;
+            g_edge_req = 0;
+            if (g_edge_sched_at && g_cycle >= g_edge_sched_at) {
+                pulse |= g_edge_sched_mask;
+                g_edge_sched_last = g_cycle;
+                g_edge_sched_at = 0;
+            }
+            if (pulse) {
+                g_edge_pulses++;
+                TBLOG("irq_edge pulse 0x%08x at cycle %llu", pulse, (unsigned long long)g_cycle);
+            }
+            g_edge_now = pulse | g_edge_level;
+            top->irq_edge = g_edge_now >> 1;   // port bit 0 = irq_edge[1]
+        }
         top->eval();
         dump();
         if (top->aresetn) {
@@ -1252,7 +1371,7 @@ int main(int argc, char **argv)
         g_qspi.tick();
         g_rx.tick();
 #ifdef VEXII_PROBE
-        if (top->aresetn) probe.tick(top.get());
+        if (top->aresetn) { probe.tick(top.get()); plic_edge_mon.tick(top.get()); }
 #endif
         top->aclk = 0;
 
@@ -1270,12 +1389,24 @@ int main(int argc, char **argv)
         }
         if (chk_on && !chk_done && first_ifetch) {
             chk_done = true;
-            size_t bad = 0, first = (size_t)-1;
-            for (size_t k = 0; k < chk_data.size(); k++)
-                if (g_ddr.rd8(chk_addr - DDR_BASE + k) != chk_data[k]) { if (first == (size_t)-1) first = k; bad++; }
-            if (bad) { chk_fail = true; TBLOG("check_mem: MISMATCH %zu bytes, first at 0x%08zx", bad, chk_addr + first); }
-            else TBLOG("check_mem: DDR model holds the image (%zu bytes @0x%08x) at the first instruction fetch from DDR",
-                       chk_data.size(), chk_addr);
+            size_t nbad = 0;
+            for (auto &r : chk) {
+                const uint32_t chk_addr = r.first;
+                const std::vector<uint8_t> &chk_data = r.second;
+                size_t bad = 0, first = (size_t)-1;
+                for (size_t k = 0; k < chk_data.size(); k++)
+                    if (g_ddr.rd8(chk_addr - DDR_BASE + k) != chk_data[k]) { if (first == (size_t)-1) first = k; bad++; }
+                if (bad) { nbad++; chk_fail = true; TBLOG("check_mem: MISMATCH %zu bytes in the region @0x%08x, first at 0x%08zx",
+                                                        bad, chk_addr, chk_addr + first); }
+                else TBLOG("check_mem: region @0x%08x + %zu bytes OK", chk_addr, chk_data.size());
+            }
+            if (!nbad) {
+                if (chk.size() == 1)
+                    TBLOG("check_mem: DDR model holds the image (%zu bytes @0x%08x) at the first instruction fetch from DDR",
+                          chk[0].second.size(), chk[0].first);
+                else
+                    TBLOG("check_mem: DDR model holds the image (all %zu regions) at the first instruction fetch from DDR", chk.size());
+            }
         }
         while (exp_idx < expects.size()) {
             size_t p = g_con.find(expects[exp_idx], exp_cursor);
@@ -1329,8 +1460,26 @@ int main(int argc, char **argv)
               g_win_ar_prot_i / n, g_win_aw / n, g_rom_text_end);
     }
     TBLOG("GPIO: led[3:1]=0x%x", g_gpio.data2);
+    TBLOG("QSPI window 0x%08x: pBus reads=%llu writes=%llu (controller %s)", QSPI_BASE,
+          (unsigned long long)g_qspi_win_rd, (unsigned long long)g_qspi_win_wr, g_qspi_absent ? "absent" : "present");
+    if (!g_qspi_absent && (g_qspi_win_rd || g_qspi_win_wr)) {
+        TBLOG("QSPI: %s", g_qspi.summary().c_str());
+        TBLOG("QSPI: SS0 asserted without shifting=%llu cycles, garbled commands=%llu, rx_overruns=%llu tx_drops=%llu "
+              "drr_empty_reads=%llu, SS0 at the end=%s",
+              (unsigned long long)g_qspi.ss_idle, (unsigned long long)g_qspi.flash.garbled_cmds,
+              (unsigned long long)g_qspi.rx_overruns, (unsigned long long)g_qspi.tx_drops,
+              (unsigned long long)g_qspi.drr_empty_reads, g_qspi.flash.selected ? "asserted" : "released");
+        if (g_qspi.flash.rd_big_cmds)
+            TBLOG("QSPI READ data phase: %llu commands >= 1 KB, %.2f cycles/word avg; largest %llu bytes, "
+                  "%.2f cycles/word",
+                  (unsigned long long)g_qspi.flash.rd_big_cmds,
+                  (double)g_qspi.flash.rd_big_span / (double)g_qspi.flash.rd_big_words,
+                  (unsigned long long)g_qspi.flash.rd_max_bytes,
+                  g_qspi.flash.rd_max_bytes >= 8 ? (double)g_qspi.flash.rd_max_span / (double)(g_qspi.flash.rd_max_bytes / 4 - 1) : 0.0);
+    }
 #ifdef VEXII_PROBE
     probe.summary();
+    plic_edge_mon.summary();
 #endif
     TBLOG("AXI protocol violations by the masters: %llu", (unsigned long long)g_axi_viol);
     if (fail) {

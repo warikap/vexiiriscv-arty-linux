@@ -11,6 +11,7 @@
  *   0x0000_0000  boot ROM (not described: firmware never touches it)
  *   0x8000_0000  DDR3 256 MiB
  *   0x9200_1000  AXI UART16550 registers (IP base + 0x1000, stride 4)
+ *   0x9500_0000  AXI Ethernet Lite (MII, MDIO, TI DP83848J PHY)
  *   0xF001_0000  CLINT (SiFive layout)
  *   0xF0C0_0000  PLIC
  *
@@ -28,6 +29,7 @@
 
 	aliases {
 		serial0 = &uart0;
+		ethernet0 = &eth0;
 	};
 
 	chosen {
@@ -115,6 +117,68 @@
 			current-speed = <500000>;
 			interrupt-parent = <&plic>;
 			interrupts = <1>;
+		};
+
+		/*
+		 * AXI Ethernet Lite (10/100, MII) at 0x9500_0000, 64 KiB, with
+		 * the MDIO master enabled; PHY: TI DP83848J of the Arty A7.
+		 * Driver: xilinx_emaclite (CONFIG_XILINX_EMACLITE). Linux 6.6
+		 * reads only reg, interrupts, xlnx,tx-ping-pong,
+		 * xlnx,rx-ping-pong, local-mac-address/mac-address and
+		 * phy-handle; it ignores xlnx,duplex, phy-mode etc. (the PHY is
+		 * always connected as MII, max. 100 Mbit/s).
+		 */
+		eth0: ethernet@95000000 {
+			compatible = "xlnx,xps-ethernetlite-3.00.a";
+			reg = <0x95000000 0x10000>;
+			/*
+			 * Level interrupt on PLIC source 3. The 6.6 driver has
+			 * no polling mode: platform_get_irq() is mandatory and
+			 * the probe fails (-ENXIO) without "interrupts", so
+			 * deleting these two lines also needs a kernel patch.
+			 */
+			interrupt-parent = <&plic>;
+			interrupts = <3>;
+			/*
+			 * Locally administered unicast address (first octet
+			 * 0x02: U/L bit set, I/G bit clear), the rest taken
+			 * from the Xilinx OUI 00:0a:35 so that the board is easy
+			 * to spot in DHCP leases; no clash with any vendor
+			 * assigned address. Change the last octet for a second
+			 * board on the same LAN. (The Digilent factory MAC lives
+			 * in the OTP area of the QSPI flash; not used here.)
+			 */
+			local-mac-address = [02 0a 35 00 00 01];
+			phy-handle = <&phy0>;
+			/*
+			 * Must match C_TX_PING_PONG / C_RX_PING_PONG of the IP
+			 * (second buffer at +0x0800 / +0x1800). Given as <1>,
+			 * not as empty booleans: the driver dereferences the
+			 * property value as a u32 (get_bool()), an empty
+			 * property would read the bytes that follow it.
+			 */
+			xlnx,tx-ping-pong = <1>;
+			xlnx,rx-ping-pong = <1>;
+
+			/*
+			 * The driver registers the MDIO bus only when the PHY
+			 * node's parent is a child of this node (it compares
+			 * the grandparent's reg with its own base).
+			 */
+			mdio {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/*
+				 * DP83848J strapped to MDIO address 1 on the Arty
+				 * A7 (PHYAD[0] pulled up); PHY ID 0x20005c90,
+				 * driver dp83848 (CONFIG_DP83848_PHY)
+				 */
+				phy0: ethernet-phy@1 {
+					reg = <1>;
+					device_type = "ethernet-phy";
+				};
+			};
 		};
 	};
 };

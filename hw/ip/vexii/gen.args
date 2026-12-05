@@ -28,6 +28,11 @@
 --allow-bypass-from=0
 --relaxed-branch
 
+# PLIC: rising edge gateway for source 3 (AXI Ethernet Lite ip2intc_irpt,
+# a one cycle pulse); every other source keeps the level gateway.
+# Option added by patches/0001-plic-edge-sources.patch (PlicEdge.scala).
+--plic-edge-sources=3
+
 # SoC: 1 hart (default --cpu-count=1), no L2 (default --l2-bytes=0),
 # no DMA, no JTAG; mBus AXI4 data width = MIG AXI width
 --litedram-width=32

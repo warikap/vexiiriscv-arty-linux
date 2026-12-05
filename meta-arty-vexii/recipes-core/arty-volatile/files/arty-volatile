@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Create the directories that base-files links into the volatile tmpfs.
+# /etc/fstab mounts an empty tmpfs on /var/volatile (and on /run) before
+# rcS, so these links dangle until their targets exist:
+#   /var/log  -> volatile/log
+#   /var/tmp  -> volatile/tmp
+#   /var/lock -> ../run/lock
+# This is the subset of initscripts' populate-volatile.sh (volatiles file
+# from base-files) that this image needs, without its shell parser and
+# sysvinit dependencies. /var/log stays a tmpfs (lost on reboot).
+
+case "$1" in
+start|restart)
+	mkdir -p /var/volatile/log /var/volatile/tmp /run/lock
+	chmod 0755 /var/volatile/log
+	chmod 1777 /var/volatile/tmp /run/lock
+	;;
+stop) ;;
+*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+exit 0

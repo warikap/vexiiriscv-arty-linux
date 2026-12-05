@@ -117,10 +117,12 @@ $(PATCH_STAMP): $(FETCH_STAMP) $(PATCHES)
 	done
 	@touch $@
 
-# Restore pristine upstream (keeps the clone, sbt caches and the fetch stamp)
+# Restore pristine upstream (keeps the clone, sbt caches and the fetch stamp);
+# files added by patches (untracked, all below src/) are removed as well
 unpatch:
 	@if [ -d $(SRC_DIR)/.git ]; then \
 		git -C $(SRC_DIR) checkout --quiet -- . ; \
+		git -C $(SRC_DIR) clean -fdq -- src ; \
 		echo "VexiiRiscv restored to pristine $(VEXII_SHA)"; \
 	fi
 	@rm -f $(PATCH_STAMP)

@@ -166,8 +166,10 @@ JOBS ?= $$(( $(shell nproc) - 2 ))
 # fsbl: build the Zynq-7000 FSBL from the XSA (needs Vitis xsct)
 # export: copy fsbl.elf and the bitstream as fpga.bin to EXPORT_DIR
 # program: load the existing bitstream into the FPGA over JTAG (volatile, does not build it)
-# mcs: build the SPI flash image (.mcs/.prm): bitstream at 0x0 + optional FLASH_IMG
-# flash: write the .mcs into the configuration flash over JTAG and reboot the FPGA from it
+# mcs: write the SPI flash image (.mcs/.prm) from the existing bitstream at 0x0 + optional
+#      FLASH_IMG (does not build the bitstream)
+# flash: write a fresh .mcs into the configuration flash over JTAG and reboot the FPGA
+#        from it (does not build the bitstream)
 # vivado: open the project in the Vivado GUI
 # bd-export: write the block design BD_NAME of the project to BD_TCL
 #            (write_bd_tcl -no_ip_version -keep_paths_as_is, MIG PRJ contents included)
@@ -185,8 +187,6 @@ route: $(ROUTE_DCP)
 fpga: $(BIT_FILE)
 
 xsa: $(XSA_FILE)
-
-mcs: $(MCS_FILE)
 
 fsbl: $(FSBL_ELF)
 
@@ -404,7 +404,17 @@ program:
 
 # SPI flash image: bitstream at offset 0, optional data image at FLASH_IMG_OFFSET
 # (write_cfgmem fails if the two regions overlap); the .prm is written next to the .mcs
-$(MCS_FILE): $(BIT_FILE) $(FLASH_IMG_ABS) Makefile
+# - phony, no prerequisites (like 'program'): it uses the bitstream that exists now and
+#   never starts the build chain (a project may have always-checked prerequisites,
+#   e.g. FORCE rules, in front of $(BIT_FILE)); run 'make fpga' first, a missing
+#   bitstream or data image is an error
+# - always rewritten (a few seconds), so the .mcs can never be older than the
+#   bitstream or the data image it is meant to contain
+mcs:
+	@test -f $(BIT_FILE) || { echo "ERROR: $(BIT_FILE) not found, build it with 'make fpga'"; exit 1; }
+	@if [ -n "$(FLASH_IMG_ABS)" ] && [ ! -f "$(FLASH_IMG_ABS)" ]; then \
+		echo "ERROR: FLASH_IMG $(FLASH_IMG_ABS) not found"; exit 1; fi
+	rm -f $(MCS_FILE) $(PRM_FILE)
 	echo "write_cfgmem -force -format mcs -size $(FLASH_SIZE) -interface $(FLASH_IFACE) \\" > $(PROJ_DIR)/generate_mcs.tcl
 	echo "  -loadbit {up 0x0 $(FPGA_TOP).bit} \\" >> $(PROJ_DIR)/generate_mcs.tcl
 	if [ -n "$(FLASH_IMG_ABS)" ]; then \
@@ -413,10 +423,12 @@ $(MCS_FILE): $(BIT_FILE) $(FLASH_IMG_ABS) Makefile
 	echo "  -file $(FPGA_TOP).mcs" >> $(PROJ_DIR)/generate_mcs.tcl
 	echo "exit" >> $(PROJ_DIR)/generate_mcs.tcl
 	cd $(PROJ_DIR) && vivado -nojournal -nolog -mode batch -source generate_mcs.tcl
+	@test -f $(MCS_FILE) || { echo "ERROR: $(MCS_FILE) not written"; exit 1; }
 
 # programming of the configuration flash through the indirect (JTAG-to-SPI) bitstream,
 # followed by a reconfiguration of the FPGA from the flash (boot_hw_device)
-flash: $(MCS_FILE)
+# (the .mcs is rewritten first by 'mcs' from the existing bitstream, no build)
+flash: mcs
 	echo "open_hw_manager" > $(PROJ_DIR)/program_flash.tcl
 	echo "connect_hw_server -url $(HW_SERVER)" >> $(PROJ_DIR)/program_flash.tcl
 	$(call HW_OPEN_TARGET_TCL,$(PROJ_DIR)/program_flash.tcl)

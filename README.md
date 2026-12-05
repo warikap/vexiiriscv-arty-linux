@@ -1,14 +1,14 @@
-# vexiiriscv-arty-linux: stage 6 snapshot
+# vexiiriscv-arty-linux: stage 7 snapshot
 
 Linux-capable VexiiRiscv SoC on the Digilent Arty A7-35, built in stages.
-This commit is the state after **stage 6: Segmented boot images for the
-UART and QSPI loaders**.
+This commit is the state after **stage 7: AXI Quad SPI and AXI Ethernet
+Lite in the SoC, Linux networking**.
 
-The boot ROM and tools/uart_load.py load an image as a sequence of frames,
-so the Linux image skips the zeros between OpenSBI and the kernel (6.3 MB
-instead of 10.2 MB); CRC tables in DDR for a QSPI copy at the SPI limit;
-QSPI constraints for SCK = ui_clk / 4; flash image layout documented in
-tools/README.md.
+AXI Quad SPI (configuration flash, STARTUPE2) and AXI Ethernet Lite (MII,
+DP83848J PHY) in the block design and the top level, a rising edge PLIC
+gateway patch for the Ethernet pulse interrupt with its simulation test,
+device tree and kernel driver, and init scripts that start DHCP at boot
+without blocking the login.
 
 The complete documentation (README.md with build, flash and boot
 instructions, RESULTS.md) is in the latest commit of this repository.
