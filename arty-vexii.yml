@@ -20,11 +20,21 @@ target: opensbi
 local_conf_header:
   arty: |
     # Board settings: meta-arty-vexii/conf/machine/arty-vexii.conf
-    # Passwordless root login on ttyS0 (testing only!)
-    EXTRA_IMAGE_FEATURES += "empty-root-password allow-empty-password allow-root-login"
+    # Passwordless root login on ttyS0 (testing only!); root may log in
+    # over SSH (allow-root-login removes dropbear's -w)
+    EXTRA_IMAGE_FEATURES += "empty-root-password allow-root-login"
     # BusyBox init + mdev, no sysvinit/systemd/udev (the image package list
     # is in meta-arty-vexii/recipes-core/images/arty-image-initramfs.bb)
     INIT_MANAGER = "mdev-busybox"
+  ssh: |
+    # SSH server dropbear (meta-arty-vexii/README.md, section SSH):
+    #   "1": root logs in over SSH without a password (dropbear -B),
+    #        testing only, any host on the LAN gets a root shell;
+    #   "0": empty passwords refused, root needs a key (below) or a password
+    ARTY_SSH_ALLOW_EMPTY_PASSWORD = "1"
+    # Optional: public keys for root, a file on the build host in
+    # authorized_keys format (absolute path)
+    #ARTY_SSH_AUTHORIZED_KEYS = "/path/to/id_ed25519.pub"
   slim: |
     # Initramfs-only system with a serial console: no graphics, no network
     # file systems, no wireless; keeps the dependency tree small

@@ -23,6 +23,12 @@
 #   PAYLOAD_TIMER_US=10000   timer test period in microseconds (simulation:
 #                            e.g. 1000 or 200 to save cycles)
 #   PAYLOAD_TIMER_N=4        number of timer rounds (last one uses wfi)
+#   PAYLOAD_SRST=shutdown    last action of the payload: SRST "shutdown"
+#                            (not supported on this board: OpenSBI returns
+#                            an error, the payload ends in a wfi loop),
+#                            "reboot" (cold reboot: OpenSBI's syscon-reboot
+#                            sets bit 3 of gpio_0 GPIO2_DATA, the SoC resets)
+#                            or "none" (wfi loop)
 #   FW_PAYLOAD_OFFSET=0x400000  payload offset from FW_TEXT_START
 #   FW_PAYLOAD_FDT_ADDR=0x82200000  where OpenSBI copies the FDT for the
 #                            next stage (upstream generic default)
@@ -70,6 +76,10 @@ PAYLOAD_BASE        := $(shell printf '0x%08X' $$(( $(FW_TEXT_START) + $(FW_PAYL
 
 PAYLOAD_TIMER_US ?= 10000
 PAYLOAD_TIMER_N  ?= 4
+PAYLOAD_SRST     ?= shutdown
+# SBI SRST reset type (0 shutdown, 1 cold reboot), -1: no SRST call
+PAYLOAD_SRST_TYPE := $(or $(if $(filter shutdown,$(PAYLOAD_SRST)),0),$(if $(filter reboot,$(PAYLOAD_SRST)),1),$(if $(filter none,$(PAYLOAD_SRST)),-1))
+$(if $(PAYLOAD_SRST_TYPE),,$(error PAYLOAD_SRST must be shutdown, reboot or none))
 PAYLOAD_TICKS    := $(shell echo $$(( $(PAYLOAD_TIMER_US) * ($(TIMEBASE_HZ) / 10000) / 100 )))
 
 DTS            ?= $(REPO)/sw/dts/arty-vexii.dts
@@ -85,6 +95,7 @@ PAYLOAD_CFLAGS := -march=$(ISA) -mabi=$(ABI) -mcmodel=medany -O2 -g \
                   -Wall -Wextra -Werror \
                   -DTIMEBASE_HZ=$(TIMEBASE_HZ)u -DTIMER_TICKS=$(PAYLOAD_TICKS)u \
                   -DTIMER_N=$(PAYLOAD_TIMER_N) -DFW_TEXT_START=$(FW_TEXT_START)u \
+                  -DSRST_TYPE=$(PAYLOAD_SRST_TYPE) \
                   -DFDT_ADDR=$(FW_PAYLOAD_FDT_ADDR)u
 PAYLOAD_LDFLAGS := -march=$(ISA) -mabi=$(ABI) -nostdlib -nostartfiles -static \
                   -T $(PAYLOAD_DIR)/payload.ld -Wl,--defsym=PAYLOAD_BASE=$(PAYLOAD_BASE) \
@@ -220,6 +231,12 @@ $(FW_ELF): $(PATCH_STAMP) $(DTB) $(PAYLOAD_BIN) FORCE
 	@fe=$$($(NM) $@ | awk '$$3 == "_fw_end" { print $$1 }'); \
 	  test $$(( 0x$$fe + 0x10000 )) -le $$(( $(PAYLOAD_BASE) )) || \
 	  { echo "error: _fw_end 0x$$fe + stack/heap reaches the payload" >&2; exit 1; }
+	@# Board reboot (syscon-reboot in the DTB, patch 0003): the generic
+	@# defconfig must still enable the syscon reset and regmap drivers
+	@for o in CONFIG_FDT_RESET=y CONFIG_FDT_RESET_SYSCON=y CONFIG_FDT_REGMAP=y CONFIG_FDT_REGMAP_SYSCON=y; do \
+	  grep -qx "$$o" $(OSBI_OUT)/platform/generic/kconfig/.config || \
+	  { echo "error: OpenSBI .config: $$o missing (needed by the reboot)" >&2; exit 1; }; \
+	done
 
 # Written by the $(FW_ELF) recipe
 $(FW_BIN): $(FW_ELF) ;
@@ -249,6 +266,7 @@ map: $(FW_ELF) $(PAYLOAD_ELF)
 	@ls -l $(FW_ELF) $(FW_BIN) $(DTB) $(PAYLOAD_BIN) $(wildcard $(BUILD)/fw_payload.frame)
 	@echo "FDT for the next stage: $(FW_PAYLOAD_FDT_ADDR) (totalsize $$(( $$(od -An -tu1 -j4 -N4 $(DTB) | awk '{ print $$1*16777216 + $$2*65536 + $$3*256 + $$4 }') )) B + fixups)"
 	@echo "Timer test: $(PAYLOAD_TIMER_N) x $(PAYLOAD_TICKS) ticks ($(PAYLOAD_TIMER_US) us)"
+	@echo "Payload end: PAYLOAD_SRST=$(PAYLOAD_SRST)"
 
 clean:
 	rm -rf $(BUILD)

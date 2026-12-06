@@ -396,7 +396,6 @@ proc create_root_design { parentCell } {
  ] $ck_rst
   set uart_txd [ create_bd_port -dir O uart_txd ]
   set uart_rxd [ create_bd_port -dir I uart_rxd ]
-  set gpio_led [ create_bd_port -dir O -from 2 -to 0 gpio_led ]
   set sw [ create_bd_port -dir I -from 3 -to 0 sw ]
   set init_calib_complete [ create_bd_port -dir O init_calib_complete ]
   set ui_clk [ create_bd_port -dir O -type clk ui_clk ]
@@ -410,6 +409,7 @@ proc create_root_design { parentCell } {
   set qspi_io1_i [ create_bd_port -dir I qspi_io1_i ]
   set qspi_ss_i [ create_bd_port -dir I qspi_ss_i ]
   set eth_ref_clk_25 [ create_bd_port -dir O -type clk eth_ref_clk_25 ]
+  set gpio2_o [ create_bd_port -dir O -from 3 -to 0 gpio2_o ]
 
   # Create instance: clk_wiz_0, and set properties
   set clk_wiz_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz clk_wiz_0 ]
@@ -481,7 +481,7 @@ proc create_root_design { parentCell } {
   set_property -dict [list \
     CONFIG.C_ALL_INPUTS {1} \
     CONFIG.C_ALL_OUTPUTS_2 {1} \
-    CONFIG.C_GPIO2_WIDTH {3} \
+    CONFIG.C_GPIO2_WIDTH {4} \
     CONFIG.C_GPIO_WIDTH {4} \
     CONFIG.C_INTERRUPT_PRESENT {0} \
     CONFIG.C_IS_DUAL {1} \
@@ -596,7 +596,7 @@ proc create_root_design { parentCell } {
   connect_bd_net -net eth_0_ip2intc_irpt  [get_bd_pins eth_0/ip2intc_irpt] \
   [get_bd_pins irq_edge_concat/In1]
   connect_bd_net -net gpio_0_gpio2_io_o  [get_bd_pins gpio_0/gpio2_io_o] \
-  [get_bd_ports gpio_led]
+  [get_bd_ports gpio2_o]
   connect_bd_net -net irq_concat_dout  [get_bd_pins irq_concat/dout] \
   [get_bd_pins vexii_0/irq]
   connect_bd_net -net irq_edge_concat_dout  [get_bd_pins irq_edge_concat/dout] \

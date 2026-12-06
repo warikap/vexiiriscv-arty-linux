@@ -12,7 +12,8 @@
 //     0x9300_0000  AXI Quad SPI (legacy, x1, FIFO 256) + 16 MB SPI NOR
 //                  (tb/qspi_model.h); +qspi_absent -> DECERR
 //     0x9400_0000  AXI GPIO dual: DATA1 0x0 / TRI1 0x4 = sw[3:0] (inputs),
-//                  DATA2 0x8 / TRI2 0xC = led[3:1] (outputs)
+//                  DATA2 0x8 / TRI2 0xC = 4 outputs: [2:0] led[3:1],
+//                  [3] soft reset request (E10.1, see 'SoC reset' below)
 //     0x9F00_0000  testbench control (simulation only, not in the SoC)
 //     everything else: DECERR, RDATA 0xDEC0DE1C (axi_crossbar decerr slave)
 //   m_axi_mem (mBus, AXI4, ID 4): MIG-like DDR model, 256 MB @ 0x8000_0000,
@@ -78,6 +79,20 @@
 //   +bus_log=<n>         print the first n bus transactions
 //   +ddr_load=<addr>:<file>  repeatable: preload a binary into the DDR model
 //                        before reset (E4-VS: fw_payload.bin at 0x80000000)
+// SoC reset (E10.3, model of arty_vexii.v E10.1): a rising edge of GPIO2_DATA
+// bit 3 (0x9400_0008, mask 0x8) resets the whole SoC: after +srst_delay
+// cycles (default 10 = 2-FF synchroniser + edge on the 25 MHz clock) aresetn
+// is held low for +srst_hold cycles (default 2000, shortened: on the board
+// 1.31 ms + MIG restart and calibration), then the CPU restarts from the reset
+// vector (boot ROM). At the start of the reset every peripheral model is reset
+// (GPIO registers 0, UART16550 registers and FIFOs, Quad SPI, outstanding pBus/
+// mBus transactions dropped), the UART characters not yet sent are lost (as
+// the TX gate holds the line high) and the DDR model is cleared (0xCC, the DDR3
+// content is not guaranteed across the MIG reset) unless +srst_keep_ddr.
+// Like the RTL, edges while a reset is pending or active are ignored.
+//   +srst_delay=<n> +srst_hold=<n> +srst_keep_ddr
+//   +srst_max=<n>        more than n SoC resets -> FAIL (default 4)
+// Every GPIO2_DATA access is logged ("GPIO DATA2 read/write").
 // Probe model only (build/model_soc_probe, -DVEXII_PROBE, tb/probe.vlt):
 //   +trap_log=<file>     one line per trap / xret / MTOPI read (cycle, cause,
 //                        privilege, PC); summary always on stderr
@@ -281,6 +296,13 @@ struct Uart {
         rxf.push_back(b);
         return true;
     }
+    size_t soc_reset() {
+        size_t lost = txf.size() + (tx_shift >= 0 ? 1 : 0);
+        rxf.clear(); txf.clear();
+        overrun = frame = intr_en = false; tx_shift = -1; tx_busy = 0;
+        rx_pre = tx_pre = intr = rd_rx = wr_tx = false;
+        return lost;
+    }
     // One clock edge
     void tick() {
         if (tx_shift >= 0 && --tx_busy == 0) { con_putc((char)tx_shift); tx_shift = -1; }
@@ -423,6 +445,16 @@ struct Uart16550 {
         default: break;
         }
     }
+    // SoC reset: registers and FIFOs (statistics kept); returns the TX
+    // characters lost (FIFO + the one being shifted out)
+    size_t soc_reset() {
+        size_t lost = txf.size() + (tx_shift >= 0 ? 1 : 0);
+        rxf.clear(); txf.clear();
+        ier = lcr = mcr = scr = dll = dlm = fcr = 0;
+        fifo_en = oe = thre_ip = false;
+        tx_shift = -1; tx_busy = 0; irq = false;
+        return lost;
+    }
     void tick() {
         if (tx_shift >= 0 && --tx_busy == 0) { con_putc((char)tx_shift); tx_shift = -1; }
         if (tx_shift < 0 && !txf.empty()) {
@@ -448,15 +480,25 @@ static size_t uart_rx_depth() { return g_use16550 ? g_u16.depth() : 16; }
 static uint64_t uart_line_char() { return g_use16550 ? g_u16.line_char() : 1760; }
 
 // ---------------------------------------------------------------------------
-// AXI GPIO (dual channel): channel 1 = sw[3:0] inputs, channel 2 = led[3:1]
+// SoC reset request (E10.3), see the header
+// ---------------------------------------------------------------------------
+static uint64_t g_srst_delay = 10, g_srst_hold = 2000;
+static uint64_t g_srst_start_at = 0;     // cycle the reset starts (0 = none pending)
+static uint64_t g_srst_release_at = 0;   // cycle aresetn is released (0 = not in reset)
+static unsigned g_soc_resets = 0;
+
+// ---------------------------------------------------------------------------
+// AXI GPIO (dual channel): channel 1 = sw[3:0] inputs, channel 2 = 4 outputs
+// (led[3:1] = bits [2:0], soft reset request = bit 3)
 // ---------------------------------------------------------------------------
 struct Gpio {
     uint32_t tri1 = 0xFFFFFFFF, data2 = 0, tri2 = 0xFFFFFFFF, sw = 0;
+    uint64_t rd2 = 0, wr2 = 0;
     uint32_t read(uint32_t off) {
         switch (off & 0xC) {
         case 0x0: return sw & 0xF;
         case 0x4: return tri1;
-        case 0x8: return data2;
+        case 0x8: rd2++; TBLOG("GPIO DATA2 read -> 0x%08x", data2); return data2;
         default:  return tri2;
         }
     }
@@ -465,12 +507,23 @@ struct Gpio {
         case 0x0: break;                   // inputs only
         case 0x4: tri1 = v; break;
         case 0x8:
-            if ((v & 7) != (data2 & 7)) TBLOG("GPIO led[3:1]=0x%x", v & 7);
-            data2 = v & 7;
+            wr2++;
+            TBLOG("GPIO DATA2 write 0x%08x (led[3:1]=0x%x, bit 3=%u)", v, v & 7, (v >> 3) & 1);
+            if ((v & 8) && !(data2 & 8)) {
+                if (g_srst_start_at || g_srst_release_at)
+                    TBLOG("GPIO2 bit 3 rising edge ignored: SoC reset already pending/active");
+                else {
+                    g_srst_start_at = g_cycle + (g_srst_delay ? g_srst_delay : 1);
+                    TBLOG("GPIO2 bit 3 rising edge: SoC reset request, reset starts at cycle %llu",
+                          (unsigned long long)g_srst_start_at);
+                }
+            }
+            data2 = v & 0xF;
             break;
         default: tri2 = v; break;
         }
     }
+    void soc_reset() { tri1 = 0xFFFFFFFF; data2 = 0; tri2 = 0xFFFFFFFF; }
 };
 static Gpio g_gpio;
 
@@ -678,6 +731,14 @@ struct PBus {
         if (!r.empty() && r.front().delay > 0) r.front().delay--;
         if (!b.empty() && b.front().delay > 0) b.front().delay--;
     }
+    // SoC reset: outstanding transactions dropped (the interconnect is reset too)
+    size_t soc_reset() {
+        size_t n = r.size() + b.size() + aw.size() + w.size();
+        r.clear(); b.clear(); aw.clear(); w.clear();
+        arready = awready = wready = rvalid = bvalid = false;
+        h_ar.pend = h_aw.pend = h_w.pend = false;
+        return n;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -851,6 +912,16 @@ struct MBus {
     void age() {
         for (auto &r : rq) if (r.delay > 0) r.delay--;
         if (!bq.empty() && bq.front().delay > 0) bq.front().delay--;
+    }
+    // SoC reset: outstanding transactions dropped (MIG AXI shim reset);
+    // incomplete W bursts are not written
+    size_t soc_reset() {
+        size_t n = rq.size() + awq.size() + wq.size() + bq.size();
+        rq.clear(); awq.clear(); wq.clear(); bq.clear();
+        cur = -1;
+        arready = awready = wready = rvalid = bvalid = false;
+        h_ar.pend = h_aw.pend = h_w.pend = false;
+        return n;
     }
 };
 
@@ -1258,6 +1329,10 @@ int main(int argc, char **argv)
     g_echo = !parg_flag("quiet");
     if (parg_str("txlog", s)) g_txlog = fopen(s.c_str(), "w");
     g_gpio.sw = (uint32_t)parg_u64("sw", 0);
+    g_srst_delay = parg_u64("srst_delay", 10);
+    g_srst_hold = parg_u64("srst_hold", 2000);
+    const bool srst_keep_ddr = parg_flag("srst_keep_ddr");
+    const unsigned srst_max = (unsigned)parg_u64("srst_max", 4);
     if (g_gpio.sw) TBLOG("GPIO switches sw[3:0]=0x%x", g_gpio.sw & 0xF);
     g_qspi_absent = parg_flag("qspi_absent");
     g_qspi.byte_cycles = parg_u64("qspi_byte_cycles", 32);
@@ -1336,6 +1411,31 @@ int main(int argc, char **argv)
 
     for (g_cycle = 0; ; g_cycle++) {
         if (g_cycle == 10) top->aresetn = 1;
+        if (g_srst_start_at && g_cycle >= g_srst_start_at) {
+            // E10.3 SoC reset (model of the arty_vexii.v soft reset)
+            g_srst_start_at = 0;
+            g_soc_resets++;
+            top->aresetn = 0;
+            g_srst_release_at = g_cycle + (g_srst_hold ? g_srst_hold : 1);
+            size_t lost = g_use16550 ? g_u16.soc_reset() : g_uart.soc_reset();
+            size_t pb = pbus.soc_reset(), mb = mbus.soc_reset();
+            g_gpio.soc_reset();
+            g_qspi.reset();
+            g_irq_level = 0; g_edge_req = 0; g_edge_level = 0; g_edge_sched_at = 0;
+            if (!srst_keep_ddr) g_ddr.pages.clear();
+            TBLOG("SoC reset #%u: aresetn=0 for %llu cycles; UART TX characters lost: %zu; dropped pBus/mBus "
+                  "transactions: %zu/%zu; GPIO, UART, QSPI reset; DDR model %s",
+                  g_soc_resets, (unsigned long long)g_srst_hold, lost, pb, mb,
+                  srst_keep_ddr ? "kept" : "cleared (0xCC)");
+            first_ifetch = 0;
+            tx_end_done = false;
+            if (g_soc_resets > srst_max) { fail = true; why = "too many SoC resets (+srst_max)"; break; }
+        }
+        if (g_srst_release_at && g_cycle >= g_srst_release_at) {
+            g_srst_release_at = 0;
+            top->aresetn = 1;
+            TBLOG("SoC reset #%u released: CPU restarts from the reset vector", g_soc_resets);
+        }
         // ---- before the rising edge: slave outputs, settle, sample ----
         pbus.drive(top.get());
         mbus.drive(top.get());
@@ -1377,6 +1477,7 @@ int main(int argc, char **argv)
 
         if (!tx_end_done && first_ifetch) {
             tx_end_done = true;
+            if (g_soc_resets) TBLOG("(boot %u after SoC reset #%u)", g_soc_resets + 1, g_soc_resets);
             bool busy = g_use16550 ? (!g_u16.txf.empty() || g_u16.tx_shift >= 0) : (!g_uart.txf.empty() || g_uart.tx_shift >= 0);
             std::string tail = g_con.substr(g_con.size() > 40 ? g_con.size() - 40 : 0);
             for (auto &c : tail) if (c == '\r' || c == '\n') c = '|';
@@ -1459,7 +1560,9 @@ int main(int argc, char **argv)
               g_win_ar / n, g_win_ar_uart / n, g_win_ar_text / n, g_win_ar_romdata / n, g_win_ar_other / n,
               g_win_ar_prot_i / n, g_win_aw / n, g_rom_text_end);
     }
-    TBLOG("GPIO: led[3:1]=0x%x", g_gpio.data2);
+    TBLOG("GPIO: led[3:1]=0x%x, DATA2 bit 3=%u, DATA2 reads=%llu writes=%llu; SoC resets=%u",
+          g_gpio.data2 & 7, (g_gpio.data2 >> 3) & 1, (unsigned long long)g_gpio.rd2, (unsigned long long)g_gpio.wr2,
+          g_soc_resets);
     TBLOG("QSPI window 0x%08x: pBus reads=%llu writes=%llu (controller %s)", QSPI_BASE,
           (unsigned long long)g_qspi_win_rd, (unsigned long long)g_qspi_win_wr, g_qspi_absent ? "absent" : "present");
     if (!g_qspi_absent && (g_qspi_win_rd || g_qspi_win_wr)) {

@@ -9,9 +9,12 @@
  *   - IPI to self (CLINT MSIP -> M-mode -> SSIP), remote fence.i;
  *   - timer: sbi_set_timer(rdtime + TIMER_TICKS), STIP in S-mode,
  *     measured delay (TIMER_N rounds, the last one waits with wfi);
- *   - SRST shutdown when available, otherwise "done" and a wfi loop.
+ *   - at the end SRST_TYPE (Makefile PAYLOAD_SRST): 0 shutdown, 1 cold
+ *     reboot, -1 none; then a wfi loop. This board has a reboot device
+ *     (syscon-reboot) but no shutdown device, so "shutdown" returns.
  *
- * The last line is "PAYLOAD RESULT: PASS" or "PAYLOAD RESULT: FAIL (<n>)".
+ * The result line is "PAYLOAD RESULT: PASS" or "PAYLOAD RESULT: FAIL (<n>)",
+ * followed by the SRST lines.
  */
 #include <stdarg.h>
 #include <stddef.h>
@@ -676,11 +679,17 @@ void payload_main(unsigned long hartid, unsigned long fdt)
 	else
 		pr("PAYLOAD RESULT: PASS\n");
 
-	if (probe(SBI_EXT_SRST)) {
-		pr("SRST: system_reset(shutdown)\n");
-		sbi_call(SBI_EXT_SRST, 0, SBI_SRST_TYPE_SHUTDOWN,
-			 SBI_SRST_REASON_NONE, 0, 0);
-		pr("SRST returned\n");
+	if (SRST_TYPE < 0) {
+		pr("SRST not requested: done, wfi loop\n");
+	} else if (probe(SBI_EXT_SRST)) {
+		struct sbiret r;
+
+		pr("SRST: system_reset(%s)\n",
+		   SRST_TYPE == SBI_SRST_TYPE_COLD_REBOOT ? "cold reboot" :
+							     "shutdown");
+		r = sbi_call(SBI_EXT_SRST, 0, SRST_TYPE,
+			     SBI_SRST_REASON_NONE, 0, 0);
+		pr("SRST returned, error %d\n", r.error);
 	} else {
 		pr("SRST not available: done, wfi loop\n");
 	}

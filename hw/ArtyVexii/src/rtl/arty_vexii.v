@@ -10,7 +10,14 @@
 //   (BRAM port A of rom_ctrl): synthesised globally in synth_1, so a changed
 //   image can never come from a stale out-of-context IP run or the IP cache.
 // - LEDs: led[0] = DDR3 calibration done (init_calib_complete),
-//   led[3:1] = AXI GPIO channel 2 outputs; sw[3:0] = GPIO channel 1 inputs.
+//   led[3:1] = AXI GPIO channel 2 outputs [2:0]; sw[3:0] = GPIO channel 1 inputs.
+// - Soft reset (Linux 'reboot' through OpenSBI syscon-reboot): writing 1 to
+//   AXI GPIO channel 2 bit 3 (gpio_0 GPIO2_DATA, 0x94000008, mask 0x8) resets
+//   the whole SoC exactly like the RESET button ck_rst (MIG sys_rst, so the
+//   MIG PLL, ui_clk, DDR3 calibration, CPU and peripherals; UART TX held
+//   idle), then the boot ROM starts from the beginning. The FPGA is not
+//   reconfigured. The request is captured outside the reset logic, on the
+//   free running 25 MHz clk_wiz output (see 'Soft reset' below).
 // - Configuration flash: AXI Quad SPI qspi_0 (0x93000000, standard SPI x1,
 //   legacy mode). SCK goes through the STARTUPE2 primitive inside the IP to
 //   the CCLK pin (no qspi_sck port); chip select and DQ0/DQ1 are buffered
@@ -26,7 +33,7 @@
 //   is in the BD wrapper. eth_rstn is the IP's phy_rst_n output, i.e. the
 //   peripheral reset (peripheral_aresetn): the PHY is held in reset from the
 //   end of the configuration until the DDR3 calibration is done, and again on
-//   every ck_rst. The PHY's 25 MHz reference clock (clk_wiz CLKOUT2, BUFG) is
+//   every ck_rst or soft reset. The PHY's 25 MHz reference clock (clk_wiz CLKOUT2, BUFG) is
 //   forwarded to the eth_ref_clk pin through an ODDR; nothing else uses it.
 //   Its interrupt (ip2intc_irpt, a one cycle pulse) is PLIC source 3 on the
 //   rising edge port irq_edge of the CPU (edge gateway, gen.args
@@ -122,7 +129,7 @@ assign qspi_cs = qspi_cs_int;
 // DDR3 calibration status on LED0 (the CPU reset is also held until
 // calibration completes, see the BD)
 wire init_calib_complete;
-wire [2:0] gpio_led;
+wire [3:0] gpio2_o;     // [2:0] LED1-3, [3] soft reset request
 
 // MIG ui_clk (81.25 MHz), the single clock domain of the SoC
 wire ui_clk;
@@ -133,30 +140,72 @@ wire ui_clk;
 always @(posedge ui_clk)
     uart_rx_sync <= {uart_rx_sync[0], uart_txd_in};
 
-assign led = {gpio_led, init_calib_complete};
+assign led = {gpio2_o[2:0], init_calib_complete};
 
-// UART TX idle (high) while the SoC is not running: ck_rst low (MIG PLL and
-// therefore ui_clk stopped, transmit register frozen) or DDR3 calibration
+// Soft reset
+// - Clock: the 25 MHz clk_wiz output (BUFG, also the PHY reference clock).
+//   clk_wiz has no reset input (only CLK100MHZ in, 'locked' out), so this
+//   clock keeps running while the SoC (MIG, ui_clk) is in reset. CLK100MHZ
+//   itself is not used here: its IBUF sits inside the clk_wiz IP, a second
+//   buffer on the same pin in the top level is not allowed.
+// - The request (GPIO register on ui_clk) passes a 2-FF synchroniser
+//   (ASYNC_REG, false path in timing.xdc). Only a rising edge seen while no
+//   soft reset is running starts one: the GPIO register keeps its value 1
+//   while ui_clk is stopped and is cleared only by the peripheral reset after
+//   the MIG has restarted, so a level trigger would reset the SoC a second
+//   time. Edges during the reset pulse (e.g. the register cleared while
+//   ui_clk is stopping) are ignored; srst_prev follows the input all the time.
+// - Pulse length: 2^15 cycles of 25 MHz = 1.31 ms (>= 1 ms, much longer than
+//   the MIG sys_rst and PLL reset minimum; the DDR3 power-up sequence is
+//   repeated by the MIG itself after the release).
+// - Power-up: all registers INIT 0, the clock starts only when clk_wiz
+//   locks, and the GPIO output resets to 0 (C_DOUT_DEFAULT_2 = 0), so there is
+//   no reset after configuration.
+wire clk_25;
+
+(* ASYNC_REG = "TRUE" *) reg [1:0] srst_sync = 2'b00;
+reg        srst_prev   = 1'b0;
+reg        srst_active = 1'b0;
+reg [14:0] srst_cnt    = 15'd0;
+
+always @(posedge clk_25) begin
+    srst_sync <= {srst_sync[0], gpio2_o[3]};
+    srst_prev <= srst_sync[1];
+
+    if (srst_active) begin
+        srst_cnt <= srst_cnt + 15'd1;
+        if (&srst_cnt)
+            srst_active <= 1'b0;
+    end else if (srst_sync[1] && !srst_prev) begin
+        srst_active <= 1'b1;
+    end
+end
+
+// SoC reset, active low: RESET button or soft reset; drives the BD port
+// ck_rst (MIG sys_rst together with clk_wiz 'locked') and the UART TX gate
+wire soc_rstn = ck_rst & ~srst_active;
+
+// UART TX idle (high) while the SoC is not running: soc_rstn low (ck_rst or
+// soft reset; MIG PLL and therefore ui_clk stopped, transmit register
+// frozen) or DDR3 calibration
 // not done yet (covers the time after configuration, when the transmit
 // register still holds its INIT value 0 and ui_clk does not run yet;
 // init_calib_complete is a MIG register with INIT 0). The reset release
 // (end of calibration) comes 16 ui_clk cycles before the CPU leaves reset,
 // so no character of the boot ROM is affected.
 wire uart_txd;
-assign uart_rxd_out = uart_txd | ~ck_rst | ~init_calib_complete;
+assign uart_rxd_out = uart_txd | ~soc_rstn | ~init_calib_complete;
 
-// PHY reference clock: 25 MHz from clk_wiz (global clock buffer) forwarded
-// to the pin through an output DDR register (D1 = 1, D2 = 0), the 7-series
-// way of driving a clock off chip
-wire eth_ref_clk_25;
-
+// PHY reference clock: 25 MHz from clk_wiz (global clock buffer, clk_25,
+// also the soft reset clock) forwarded to the pin through an output DDR
+// register (D1 = 1, D2 = 0), the 7-series way of driving a clock off chip
 ODDR #(
      .DDR_CLK_EDGE ("SAME_EDGE")
     ,.INIT         (1'b0)
     ,.SRTYPE       ("SYNC")
 ) u_eth_ref_clk (
      .Q  (eth_ref_clk)
-    ,.C  (eth_ref_clk_25)
+    ,.C  (clk_25)
     ,.CE (1'b1)
     ,.D1 (1'b1)
     ,.D2 (1'b0)
@@ -187,13 +236,13 @@ bootrom_mem u_rom
 system_wrapper u_system
 (
      .CLK100MHZ           (CLK100MHZ)
-    ,.ck_rst              (ck_rst)
+    ,.ck_rst              (soc_rstn)
 
     ,.uart_txd            (uart_txd)
     ,.uart_rxd            (uart_rx_sync[1])
     ,.ui_clk              (ui_clk)
 
-    ,.gpio_led            (gpio_led)
+    ,.gpio2_o             (gpio2_o)
     ,.sw                  (sw)
     ,.init_calib_complete (init_calib_complete)
 
@@ -207,7 +256,7 @@ system_wrapper u_system
     ,.qspi_ss_o           (qspi_ss_o)
     ,.qspi_ss_t           (qspi_ss_t)
 
-    ,.eth_ref_clk_25      (eth_ref_clk_25)
+    ,.eth_ref_clk_25      (clk_25)
     ,.MII_col             (eth_col)
     ,.MII_crs             (eth_crs)
     ,.MII_rst_n           (eth_rstn)

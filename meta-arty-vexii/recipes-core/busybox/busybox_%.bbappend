@@ -5,7 +5,8 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 
 # line-editing.cfg: longer ash command lines (pasting over the console)
 # network.cfg: network applets for eth0 (AXI Ethernet Lite)
-SRC_URI:append:arty-vexii = " file://line-editing.cfg file://network.cfg"
+# devmem.cfg: devmem applet (register access for diagnostics)
+SRC_URI:append:arty-vexii = " file://line-editing.cfg file://network.cfg file://devmem.cfg"
 
 # udhcpc.d/50default: "ip addr replace" instead of "ip addr add", so a
 # DHCP renew of the same lease does not print

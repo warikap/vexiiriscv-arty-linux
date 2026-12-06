@@ -4,3 +4,11 @@ see ../Makefile, target 'patch'.
 0001, 0002: upstream commits d1dad07c and 92e8affb (OpenSBI v1.5), needed
 to link with the bare-metal riscv64-unknown-elf binutils 2.42 (Ubuntu):
 no --exclude-libs, no .dynsym section without -pie.
+
+0003: upstream commit 8536a351 (OpenSBI v1.9), needed by the board reboot
+(syscon-reboot on gpio_0 GPIO2_DATA, offset 0x8, see sw/dts): in v1.4 the
+syscon regmap sets reg_stride = reg_io_width * 8 (bits instead of bytes),
+so with reg-io-width = 4 every offset that is not a multiple of 32 fails
+regmap_reg_valid() and the reboot write is silently dropped (the hart just
+hangs). Applied in both builds: here and in Yocto
+(meta-arty-vexii/recipes-bsp/opensbi/opensbi_%.bbappend).

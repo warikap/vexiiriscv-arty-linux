@@ -28,6 +28,7 @@
 
 /* SRST */
 #define SBI_SRST_TYPE_SHUTDOWN		0
+#define SBI_SRST_TYPE_COLD_REBOOT	1
 #define SBI_SRST_REASON_NONE		0
 
 struct sbiret {

@@ -55,6 +55,16 @@
 #                     gateway monitor: no lost edge, coverage of the windows [E7.1b-V]
 #   mtopi             Smaia mtopi CSR: IID/priority, delegation, OpenSBI-style
 #                     handler loop (tests/mtopi/mtopi.S)              [E4-VS]
+#   reboot            E10.3: OpenSBI PAYLOAD_SRST=reboot (make opensbi-srst-reboot)
+#                     booted by the ROM from the QSPI flash model (sw[0]=1):
+#                     'Platform Reboot Device : syscon-reboot', SRST cold
+#                     reboot -> syscon read + write of 0x94000008 (bit 3) ->
+#                     SoC reset model (tb_soc.cpp) -> boot ROM banner, DDR
+#                     test, QSPI boot and OpenSBI banner again (one reset);
+#                     with and without AXI jitter (REBOOT_VARIANTS). Negative:
+#                     PAYLOAD_SRST=shutdown -> SRST returns an error, no
+#                     GPIO2 access after the jump, no reset (SRST_HOLD,
+#                     REBOOT_NEG_POST cycles observed after the SRST call)
 #   opensbi           OpenSBI 1.4 fw_payload (simulation variant, make
 #                     opensbi-sim) preloaded into the DDR model, stub ROM;
 #                     banner values, PAYLOAD RESULT: PASS, FDT no-map, timer
@@ -917,6 +927,94 @@ opensbi)
         common_checks "$LOG"
         grep -ao "\[TB\] *[0-9]*: expect\[1\] seen" "$LOG" | sed "s/^\[TB\] *\([0-9]*\):.*/INFO: [$v]   PAYLOAD RESULT at cycle \1/"
     done
+    ;;
+reboot)
+    mk model-soc
+    for sv in reboot shutdown; do
+        $MAKE --no-print-directory -s -C "$SIM_DIR" opensbi-srst-$sv >"$LOGS/opensbi-srst-$sv.txt" 2>&1 ||
+            { echo "FAIL: make opensbi-srst-$sv"; tail -20 "$LOGS/opensbi-srst-$sv.txt"; exit 1; }
+        sh "$TOP/tools/mk-flash-img.sh" -o "$FRAMES/srst-$sv.img" "$BUILD/opensbi-srst-$sv/fw_payload.elf" \
+            >"$FRAMES/srst-$sv.mkimg.txt" 2>&1 || { echo "FAIL: mk-flash-img.sh ($sv)"; cat "$FRAMES/srst-$sv.mkimg.txt"; exit 1; }
+        info "OpenSBI PAYLOAD_SRST=$sv: fw_payload.elf md5 $(md5sum <"$BUILD/opensbi-srst-$sv/fw_payload.elf" | cut -c1-8), flash image $(stat -c %s "$FRAMES/srst-$sv.img") B ($(grep -c '^' <(grep -a 'frame' "$FRAMES/srst-$sv.mkimg.txt")) frame lines)"
+    done
+    # the SRST type of each variant is checked on the console ("system_reset(cold reboot)" / "(shutdown)")
+    grep -q "reg_stride = srm->reg_io_width;" "$BUILD/opensbi/src/upstream/opensbi/lib/utils/regmap/fdt_regmap_syscon.c" &&
+        pass "patch 0003 (regmap syscon reg_stride in bytes) applied in the OpenSBI copy" || fail "patch 0003 not applied"
+    BANNER="VexiiRiscv Arty A7-35 boot ROM src-"
+    HOLD=${SRST_HOLD:-2000}
+    FAIL_ON=(+fail_on=TRAP +fail_on="QSPI boot failed" +fail_on="Waiting for image" +fail_on="unhandled local interrupt" +fail_on="UNEXPECTED S-MODE TRAP")
+    # tb_lines <log> <regex>: TB lines (line number:cycle:text)
+    tbl() { grep -anE "$2" "$1" | sed -E 's/^([0-9]+):\[TB\] *([0-9]+): /\1:\2:/'; }
+    for v in ${REBOOT_VARIANTS:-base jitter}; do
+        case $v in base) vargs=() ;; jitter) vargs=(+jitter=17) ;; *) echo "unknown variant $v"; exit 2 ;; esac
+        name=reboot-$v
+        run $name +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$FRAMES/srst-reboot.img" "${vargs[@]}" \
+            +srst_hold=$HOLD +srst_max=1 \
+            +expect="$BANNER" +expect="Jumping to 0x80000000" +expect="OpenSBI v1.4" +expect="Platform Reboot Device" \
+            +expect="PAYLOAD RESULT: PASS" +expect="SRST: system_reset(cold reboot" \
+            +expect="$BANNER" +expect="PASS" +expect="Jumping to 0x80000000" +expect="OpenSBI v1.4" +expect="Platform Reboot Device" \
+            "${FAIL_ON[@]}" +fail_on="SRST returned" +max_cycles=${REBOOT_MAX_CYCLES:-150000000} +post_cycles=1000
+        TX=$LOGS/$name.tx; T=$(tr -d '\r' <"$TX")
+        [ "$RC" = 0 ] && pass "[$v] run rc=0: banner, QSPI boot, OpenSBI, SRST cold reboot, banner, QSPI boot, OpenSBI again" ||
+            fail "[$v] run rc=$RC ($(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' '))"
+        rd=$(echo "$T" | grep -a -m1 "^Platform Reboot Device" | sed 's/^[^:]*: *//')
+        [ "$rd" = "syscon-reboot" ] && pass "[$v] OpenSBI: 'Platform Reboot Device : $rd'" || fail "[$v] Platform Reboot Device '$rd'"
+        nb=$(echo "$T" | grep -ac "^$BANNER")
+        [ "$nb" = 2 ] && pass "[$v] boot ROM banner twice (power-up + after the SoC reset)" || fail "[$v] ROM banner count $nb (expected 2)"
+        nd=$(echo "$T" | grep -acE "^DDR test 0x80000000 \+1024 KB: .* PASS")
+        [ "$nd" = 2 ] && pass "[$v] ROM DDR test PASS in both boots" || fail "[$v] DDR test PASS count $nd"
+        nj=$(echo "$T" | grep -ac "^Jumping to 0x80000000"); no=$(echo "$T" | grep -ac "^OpenSBI v1.4")
+        [ "$nj" = 2 ] && [ "$no" = 2 ] && pass "[$v] two QSPI boots to 0x80000000 and two OpenSBI banners" || fail "[$v] jumps $nj, OpenSBI banners $no"
+        # TB event order: first DDR fetch (boot 1) -> DATA2 read -> DATA2 write bit 3 -> edge -> reset -> release
+        if1=$(tbl "$LOG" "first instruction fetch from DDR" | head -1)
+        rs=$(tbl "$LOG" "SoC reset #1: aresetn=0" | head -1)
+        rel=$(tbl "$LOG" "SoC reset #1 released" | head -1)
+        nrs=$(grep -ac "SoC reset #[0-9]*: aresetn=0" "$LOG")
+        [ "$nrs" = 1 ] && [ -n "$rs" ] && [ -n "$rel" ] && pass "[$v] exactly one SoC reset (start and release logged)" || fail "[$v] SoC resets: $nrs"
+        l_if1=${if1%%:*}; l_rs=${rs%%:*}
+        win=$(awk -v a="${l_if1:-0}" -v b="${l_rs:-0}" 'NR > a && NR < b' "$LOG" | grep -a "GPIO DATA2\|GPIO2 bit 3")
+        echo "$win" | sed "s/^\[TB\] */INFO: [$v]   /"
+        acc=$(echo "$win" | grep -a "GPIO DATA2" | sed -E 's/.*GPIO DATA2 (read|write)( -> )? ?(0x[0-9a-f]{8}).*/\1 \3/' | tr '\n' ',')
+        [ "$acc" = "read 0x00000000,write 0x00000008," ] &&
+            pass "[$v] after the jump: syscon read-modify-write of 0x94000008: read 0x0, write 0x8 (nothing else)" ||
+            fail "[$v] GPIO DATA2 accesses after the jump: '$acc'"
+        cw=$(echo "$win" | grep -a "GPIO DATA2 write" | sed -E 's/^\[TB\] *([0-9]+):.*/\1/')
+        cr=${rs#*:}; cr=${cr%%:*}
+        [ -n "$cw" ] && [ $((cr - cw)) = 10 ] && pass "[$v] reset starts $((cr - cw)) cycles after the write (+srst_delay 10)" || fail "[$v] write cycle '$cw', reset cycle '$cr'"
+        cl=${rel#*:}; cl=${cl%%:*}
+        [ -n "$cl" ] && [ $((cl - cr)) = "$HOLD" ] && pass "[$v] aresetn low for $HOLD cycles" || fail "[$v] reset hold $((cl - cr))"
+        echo "$rs" | sed -E "s/^[0-9]+:[0-9]+:/INFO: [$v]   /"
+        lost=$(echo "$rs" | sed -nE 's/.*UART TX characters lost: ([0-9]+).*/\1/p')
+        info "[$v] UART TX characters lost by the reset: ${lost:-?}; console before the 2nd banner: '$(echo "$T" | grep -a -B2 -m2 "^$BANNER" | tail -3 | head -2 | tr '\n' '|')'"
+        # the second boot starts from the reset vector: first pBus fetch after the release is the ROM
+        nf=$(grep -ac "first instruction fetch from DDR" "$LOG")
+        [ "$nf" = 2 ] && pass "[$v] second boot reaches DDR (first DDR fetch logged again, boot 2 after SoC reset #1)" || fail "[$v] first DDR fetch lines: $nf"
+        ud=$(grep -ac "UART16550: divisor $UART_DIV, LCR 0x03" "$LOG")
+        [ "$ud" -ge 3 ] && pass "[$v] UART16550 reprogrammed after the reset (divisor lines: $ud)" || fail "[$v] divisor lines: $ud"
+        grep -a "GPIO: led" "$LOG" | sed "s/^\[TB\] *[0-9]*: /INFO: [$v]   /"
+        qspi_checks "$LOG" 0 "[$v] "
+        common_checks "$LOG"
+    done
+    # negative: SRST shutdown is not supported -> no syscon access, no reset
+    name=reboot-neg
+    run $name +rom="$ROM" "${UART[@]}" +sw=1 "${QSPI_ARGS[@]}" +qspi_img="$FRAMES/srst-shutdown.img" +srst_hold=$HOLD +srst_max=0 \
+        +expect="$BANNER" +expect="Jumping to 0x80000000" +expect="OpenSBI v1.4" +expect="Platform Reboot Device" \
+        +expect="PAYLOAD RESULT: PASS" +expect="SRST: system_reset(shutdown)" +expect="SRST returned, error" +expect=$'\n' \
+        "${FAIL_ON[@]}" +max_cycles=${REBOOT_MAX_CYCLES:-150000000} +post_cycles=${REBOOT_NEG_POST:-1000000}
+    TX=$LOGS/$name.tx; T=$(tr -d '\r' <"$TX")
+    [ "$RC" = 0 ] && pass "[neg] run rc=0: SRST shutdown returned, observed ${REBOOT_NEG_POST:-1000000} more cycles" ||
+        fail "[neg] run rc=$RC ($(grep -a 'RESULT\|missing' "$LOG" | head -2 | tr '\n' ' '))"
+    info "[neg] console: '$(echo "$T" | grep -a "^SRST")'"
+    er=$(echo "$T" | grep -a -m1 "^SRST returned, error" | sed 's/.*error //')
+    [ -n "$er" ] && [ "$er" -lt 0 ] && pass "[neg] SRST shutdown returns error $er (not supported)" || fail "[neg] SRST error '$er'"
+    grep -aq "SoC reset #" "$LOG" && fail "[neg] SoC reset in the log" || pass "[neg] no SoC reset"
+    nb=$(echo "$T" | grep -ac "^$BANNER")
+    [ "$nb" = 1 ] && pass "[neg] boot ROM banner once" || fail "[neg] ROM banner count $nb"
+    if1=$(tbl "$LOG" "first instruction fetch from DDR" | head -1)
+    n2=$(awk -v a="${if1%%:*}" 'NR > a' "$LOG" | grep -ac "GPIO DATA2")
+    [ -n "$if1" ] && [ "$n2" = 0 ] && pass "[neg] no GPIO DATA2 (0x94000008) read or write after the jump to OpenSBI" || fail "[neg] GPIO DATA2 accesses after the jump: $n2"
+    grep -a "GPIO: led" "$LOG" | sed "s/^\[TB\] *[0-9]*: /INFO: [neg]   /"
+    common_checks "$LOG"
     ;;
 *)
     echo "unknown test $TEST"; exit 2 ;;

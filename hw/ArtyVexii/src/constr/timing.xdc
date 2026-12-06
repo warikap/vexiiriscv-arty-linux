@@ -26,6 +26,33 @@
 set_false_path -from [get_ports {ck_rst sw[*] btn[*] uart_txd_in}]
 set_false_path -to   [get_ports {led[*] uart_rxd_out qspi_dq[2] qspi_dq[3]}]
 
+## Soft reset (arty_vexii.v): GPIO channel 2 bit 3 (register on ui_clk) is
+## captured by a 2-FF synchroniser (ASYNC_REG) on the 25 MHz clk_wiz output.
+## Both clocks come from CLK100MHZ, but the request is a level crossing with
+## no phase relation needed (and ui_clk may stop while it is being sampled):
+## no timing to the first synchroniser stage. The stretched pulse srst_active
+## goes, like the ck_rst port, to the MIG sys_rst (asynchronous, synchronised
+## inside the MIG) and to the UART TX gate (port uart_rxd_out, false path
+## above): not timed. Only the path through the MIG sys_rst pin is cut; the
+## soft reset counter itself (top level, clk_25) stays timed.
+## Inside the MIG, sys_rst presets the reset synchronisers of the IDELAYCTRL
+## (clk_200) and of the ui_clk domain (rstdiv0); ck_rst (port) and
+## srst_active (clk_25) share that preset through and_sys_rst, which
+## report_cdc flags as CDC-12 (multi-clock fan-in) and CDC-10 (LUT before
+## the synchroniser). Both are level resets held for >= 1.31 ms (srst_active)
+## or a button press, combined by one LUT (no glitch on a single input
+## change): waived. What remains is the same as for ck_rst: CDC-8 (the MIG
+## synchronisers carry no ASYNC_REG) and methodology TIMING-10 (Warning).
+set_false_path -to   [get_cells {srst_sync_reg[0]}]
+set_false_path -from [get_cells srst_active_reg] \
+    -through [get_pins u_system/system_i/mig_7series_0/sys_rst]
+create_waiver -quiet -type CDC -id CDC-12 -user arty_vexii \
+    -from [get_pins srst_active_reg/C] \
+    -description "Soft reset srst_active (clk_25) and ck_rst share the MIG sys_rst preset, see timing.xdc"
+create_waiver -quiet -type CDC -id CDC-10 -user arty_vexii \
+    -from [get_pins srst_active_reg/C] \
+    -description "Soft reset srst_active (clk_25) and ck_rst share the MIG sys_rst preset, see timing.xdc"
+
 ## CLK100MHZ carries two primary clocks: sys_clk_pin from the master XDC
 ## (create_clock -add) and the one created by the clk_wiz IP on its input.
 ## They are the same physical clock, so the two clock trees must never be

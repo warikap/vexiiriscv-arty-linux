@@ -337,3 +337,50 @@ clean:
 	rm -rf $(BUILD)
 
 FORCE:
+
+###################################################################
+# E10.3: soft reset logic of the top level arty_vexii.v (read only)
+###################################################################
+#   test-srst-rtl  hw/ArtyVexii/src/rtl/arty_vexii.v unmodified, block design
+#                  and primitives stubbed (tb/srst/): one srst_active pulse of
+#                  32768 clk_25 cycles, soc_rstn / UART TX gate / LED mapping,
+#                  no second pulse (bit 3 kept, dropped or toggled during the
+#                  pulse), none after power-up, ck_rst alone; rc 0 = PASS
+#   test-reboot    OpenSBI PAYLOAD_SRST=reboot from the QSPI flash model:
+#                  syscon-reboot read + write 0x94000008 <- 0x8 -> SoC reset
+#                  model (tb_soc.cpp) -> boot ROM banner again; negative run
+#                  PAYLOAD_SRST=shutdown (no write, no reset)  (tests/run.sh reboot)
+
+TOP_RTL     := $(TOP_DIR)/hw/ArtyVexii/src/rtl/arty_vexii.v
+SRST_DIR    := $(BUILD)/model_srst
+SRST_MODEL  := $(SRST_DIR)/Vtb_srst_top
+SRST_SRCS   := tb/srst/tb_srst_top.v tb/srst/srst_stubs.v
+
+.PHONY: model-srst test-srst-rtl test-reboot
+
+# OpenSBI simulation variant (as opensbi-sim) with PAYLOAD_SRST=<v>, built from
+# the private copy into build/opensbi-srst-<v> (sw/opensbi is only read)
+opensbi-srst-%: FORCE
+	@mkdir -p $(OSBI_COPY) $(BUILD)/opensbi-srst-$*
+	rsync -a --delete --exclude=/build $(OSBI_SW)/ $(OSBI_COPY)/
+	$(MAKE) -C $(OSBI_COPY) $(filter-out BUILD=%,$(OSBI_SIM_ARGS)) BUILD=$(BUILD)/opensbi-srst-$* PAYLOAD_SRST=$* \
+		opensbi check-isa map > $(BUILD)/opensbi-srst-$*.build.log 2>&1 \
+		|| { tail -40 $(BUILD)/opensbi-srst-$*.build.log; exit 1; }
+
+test-reboot: FORCE
+	BUILD="$(BUILD)" MAKE="$(MAKE)" JITTER=$(JITTER) TRACE=$(TRACE) UART_CYCLES=$(UART_CYCLES) UART_KIND=16550 \
+	UART_DIV=$(UART_DIV) ROM_IMG="$(ROM_IMG)" tests/run.sh reboot
+
+model-srst: $(SRST_MODEL)
+
+$(SRST_MODEL): tb/srst/tb_srst.cpp $(SRST_SRCS) $(TOP_RTL)
+	@mkdir -p $(SRST_DIR)
+	$(VERILATOR) --cc --exe --build -j 0 -O2 --trace-fst --top-module tb_srst_top -Wno-fatal -Wno-lint -Wno-style \
+		-CFLAGS "-O2 -std=c++17" -Mdir $(SRST_DIR) -o Vtb_srst_top \
+		$(abspath $(SRST_SRCS)) $(TOP_RTL) $(abspath tb/srst/tb_srst.cpp) > $(SRST_DIR).build.log 2>&1 \
+		|| { tail -40 $(SRST_DIR).build.log; exit 1; }
+	@echo "model: $@"
+
+test-srst-rtl: $(SRST_MODEL)
+	@mkdir -p $(BUILD)/logs
+	@set -o pipefail; $(SRST_MODEL) $(if $(filter 1,$(TRACE)),+trace=$(BUILD)/logs/srst-rtl.fst) 2>&1 | tee $(BUILD)/logs/srst-rtl.log

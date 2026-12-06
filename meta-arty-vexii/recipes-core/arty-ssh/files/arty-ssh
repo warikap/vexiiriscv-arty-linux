@@ -1,0 +1,113 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SSH server (dropbear) without delaying the login prompt.
+#
+# One background job creates the host key and then becomes the server
+# (exec dropbear -F, so the job's PID is the dropbear PID):
+#   - ed25519 host key only (RSA key generation takes minutes on this
+#     rv32 core); the root file system is the initramfs, so the key lives
+#     in RAM and a new one is created on every boot (clients will see a
+#     changed host key after each reboot, see meta-arty-vexii/README.md);
+#   - dropbearkey and dropbear block in getrandom() until the kernel CRNG
+#     is initialised (no hardware RNG here; a blocking getrandom() makes
+#     the kernel collect timer jitter entropy, about 256 ticks of 10 ms);
+#     this happens in the background job, rcS is not delayed. The kernel
+#     collects that entropy in a loop in the waiting process, which stays
+#     runnable: the job runs at nice 19 until the key exists, so getty and
+#     the login are not slowed down, and back at nice 0 for the server (the
+#     SSH sessions inherit its priority).
+# Messages (key fingerprint, connections, errors) go to
+# /var/log/arty-ssh.log (tmpfs, created by rcS.d/S01arty-volatile), with
+# the uptime of each step, so the time until the server listens can be
+# read there.
+#
+# Options: /etc/default/dropbear (package dropbear). DROPBEAR_EXTRA_ARGS
+# gets -B (log in to accounts with an empty password, i.e. root) at image
+# build time when ARTY_SSH_ALLOW_EMPTY_PASSWORD = "1" (arty-vexii.yml).
+
+DAEMON=/usr/sbin/dropbear
+KEYGEN=/usr/sbin/dropbearkey
+HOSTKEY=/etc/dropbear/dropbear_ed25519_host_key
+PIDFILE=/var/run/dropbear.pid
+LOG=/var/log/arty-ssh.log
+DROPBEAR_PORT=22
+DROPBEAR_EXTRA_ARGS=
+[ -r /etc/default/dropbear ] && . /etc/default/dropbear
+
+uptime_s() {
+	cut -d' ' -f1 /proc/uptime
+}
+
+# Background job: host key, then the server in the foreground of this job
+# (-F), logging to stderr (-E), i.e. to the log file
+run() {
+	# PID of this job (builtin read: /proc/self is this shell)
+	read -r self rest < /proc/self/stat
+	renice 19 -p $self > /dev/null
+	echo "arty-ssh: start at $(uptime_s) s, args: $DROPBEAR_EXTRA_ARGS"
+	if [ ! -s $HOSTKEY ]; then
+		rm -f $HOSTKEY
+		mkdir -p ${HOSTKEY%/*}
+		t0=$(uptime_s)
+		$KEYGEN -t ed25519 -f $HOSTKEY || {
+			echo "arty-ssh: dropbearkey FAILED at $(uptime_s) s"
+			rm -f $HOSTKEY
+			exit 1
+		}
+		echo "arty-ssh: ed25519 host key created ($t0 .. $(uptime_s) s)"
+	fi
+	renice 0 -p $self > /dev/null
+	echo "arty-ssh: dropbear listening on port $DROPBEAR_PORT at $(uptime_s) s"
+	exec $DAEMON -F -E -r $HOSTKEY -p $DROPBEAR_PORT -P $PIDFILE \
+		$DROPBEAR_EXTRA_ARGS
+}
+
+start() {
+	if [ ! -x $DAEMON ] || [ ! -x $KEYGEN ]; then
+		echo "arty-ssh: no dropbear, skipped"
+		return 0
+	fi
+	if [ -r $PIDFILE ] && kill -0 $(cat $PIDFILE) 2>/dev/null; then
+		echo "arty-ssh: dropbear already running (pid $(cat $PIDFILE))"
+		return 0
+	fi
+
+	# Test the log in this shell (see arty-network): a failed redirection
+	# on the background job would silently skip the server
+	log=$LOG
+	if ! true 2>/dev/null >> "$log"; then
+		echo "arty-ssh: cannot open $log, dropbear output discarded"
+		log=/dev/null
+	fi
+	run < /dev/null >> "$log" 2>&1 &
+	pid=$!
+	# dropbear writes the same PID itself once it listens (-P)
+	echo $pid > $PIDFILE 2>/dev/null
+	case " $DROPBEAR_EXTRA_ARGS " in
+	*" -B "*) pw="empty passwords ALLOWED" ;;
+	*) pw="empty passwords refused" ;;
+	esac
+	echo "arty-ssh: dropbear starting in the background (pid $pid, ed25519, $pw, log: $log)"
+}
+
+stop() {
+	if [ -r $PIDFILE ]; then
+		pid=$(cat $PIDFILE)
+		kill $pid 2>/dev/null
+		# Up to 1 s for the server (or dropbearkey's shell) to exit
+		n=10
+		while [ $n -gt 0 ] && kill -0 $pid 2>/dev/null; do
+			usleep 100000
+			n=$((n - 1))
+		done
+	fi
+	rm -f $PIDFILE
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart) stop; start ;;
+*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+exit 0

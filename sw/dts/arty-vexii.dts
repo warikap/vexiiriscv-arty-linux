@@ -11,6 +11,7 @@
  *   0x0000_0000  boot ROM (not described: firmware never touches it)
  *   0x8000_0000  DDR3 256 MiB
  *   0x9200_1000  AXI UART16550 registers (IP base + 0x1000, stride 4)
+ *   0x9400_0000  AXI GPIO gpio_0 (GPIO2_DATA +0x8: LED1-3, bit 3 = SoC reset)
  *   0x9500_0000  AXI Ethernet Lite (MII, MDIO, TI DP83848J PHY)
  *   0xF001_0000  CLINT (SiFive layout)
  *   0xF0C0_0000  PLIC
@@ -18,6 +19,13 @@
  * No reserved-memory node for OpenSBI here: OpenSBI 1.4 adds
  * /reserved-memory/mmode_resv*@80000000 (no-map) for its own M-mode-only
  * domain regions in fdt_reserved_memory_fixup(), independently of PMP.
+ *
+ * Reboot: Linux calls SBI SRST (CONFIG_RISCV_SBI), OpenSBI's syscon-reboot
+ * driver sets bit 3 of GPIO2_DATA (read-modify-write, the LEDs keep their
+ * state), the FPGA logic stretches it into a reset of the whole SoC (same
+ * path as the reset button), the boot ROM starts again. There is no
+ * syscon-poweroff: the board cannot switch its power off, so SRST SHUTDOWN
+ * is "not supported" and Linux halts the hart itself after "Power down".
  */
 /dts-v1/;
 
@@ -74,6 +82,22 @@
 		};
 	};
 
+	/*
+	 * Board reset for OpenSBI (lib/utils/reset/fdt_reset_syscon.c,
+	 * CONFIG_FDT_RESET_SYSCON + CONFIG_FDT_REGMAP_SYSCON, both in the
+	 * generic defconfig; needs patch 0003, see sw/opensbi/patches).
+	 * GPIO2_DATA = 0x9400_0008: bits [2:0] LED1-3, bit 3 = soft reset of
+	 * the SoC (write 1). Linux has no driver for it (no POWER_RESET, no
+	 * MFD_SYSCON): it reboots through SBI SRST only.
+	 */
+	reboot {
+		compatible = "syscon-reboot";
+		regmap = <&gpio0_syscon>;
+		offset = <0x8>;
+		mask = <0x8>;
+		value = <0x8>;
+	};
+
 	memory@80000000 {
 		device_type = "memory";
 		reg = <0x80000000 0x10000000>;
@@ -117,6 +141,21 @@
 			current-speed = <500000>;
 			interrupt-parent = <&plic>;
 			interrupts = <1>;
+		};
+
+		/*
+		 * AXI GPIO gpio_0, described only as a syscon register block
+		 * for the reboot node above (no "xlnx,xps-gpio-1.00.a": the
+		 * kernel has no GPIO driver, the LEDs belong to the boot ROM;
+		 * channel 1 (sw[3:0], input) is not used by Linux). OpenSBI
+		 * maps it as a shared M/SU read-write MMIO region of the root
+		 * domain. 32-bit registers, word accesses only.
+		 */
+		gpio0_syscon: syscon@94000000 {
+			compatible = "syscon";
+			reg = <0x94000000 0x10000>;
+			reg-io-width = <4>;
+			native-endian;
 		};
 
 		/*
