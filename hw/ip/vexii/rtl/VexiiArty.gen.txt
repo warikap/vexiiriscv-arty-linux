@@ -3,8 +3,8 @@ upstream: https://github.com/SpinalHDL/VexiiRiscv.git
 sha:      235753e24f2d960e49a0852205bae1400bf22c19
 patches:  0001-plic-edge-sources.patch
 java:     openjdk version "21.0.13.1" 2026-11-17
-command:  runMain vexiiriscv.soc.litex.SocGen --xlen=32 --with-mul --with-div --with-rva --with-supervisor --with-user --with-rdtime --reset-vector=0 --fetch-l1 --fetch-l1-ways=1 --lsu-l1 --lsu-l1-ways=1 --allow-bypass-from=0 --relaxed-branch --plic-edge-sources=3 --litedram-width=32 --memory-region=0,65536,x,p --memory-region=2147483648,268435456,xc,m --memory-region=2415919104,268435456,rw,p --netlist-name=VexiiArty
-sha256:   f9f33b9f6d2f356695d95a92b4047fa5ea7108a336734b2ffff928f9db1da762
+command:  runMain vexiiriscv.soc.litex.SocGen --xlen=32 --with-mul --with-div --with-rva --with-supervisor --with-user --with-rdtime --reset-vector=0 --fetch-l1 --fetch-l1-ways=2 --lsu-l1 --lsu-l1-ways=2 --with-btb --with-gshare --with-ras --allow-bypass-from=0 --relaxed-branch --regfile-async --with-lsu-bypass --with-late-alu --plic-edge-sources=3 --litedram-width=32 --memory-region=0,65536,x,p --memory-region=2147483648,268435456,xc,m --memory-region=2415919104,268435456,rw,p --netlist-name=VexiiArty
+sha256:   1ab747685c6f0ed349205dd9cc727809fda022287e381907dbdae1d7f9e6ab6c
 
 # gen.args
 # Options for vexiiriscv.soc.litex.SocGen (single source of truth).
@@ -26,16 +26,26 @@ sha256:   f9f33b9f6d2f356695d95a92b4047fa5ea7108a336734b2ffff928f9db1da762
 # Boot from the BRAM boot ROM on pBus at 0x0 (default is 0x80000000)
 --reset-vector=0
 
-# L1 caches: 1 way x 64 sets (default) x 64 B lines = 4 KiB each.
+# L1 caches: 2 ways x 64 sets (default) x 64 B lines = 8 KiB each.
 # The data cache is write-back, non-coherent (single hart, no DMA).
 --fetch-l1
---fetch-l1-ways=1
+--fetch-l1-ways=2
 --lsu-l1
---lsu-l1-ways=1
+--lsu-l1-ways=2
 
-# Pipeline / timing
+# Branch prediction: BTB + gshare + return address stack
+--with-btb
+--with-gshare
+--with-ras
+
+# Pipeline / timing (configuration E2, see cores/vexiiriscv in riscv-softcore-bench):
+# asynchronous register file read (LUTRAM, one stage less), LSU bypass,
+# late ALU (implies bypass from stage 0 and late store rs2)
 --allow-bypass-from=0
 --relaxed-branch
+--regfile-async
+--with-lsu-bypass
+--with-late-alu
 
 # PLIC: rising edge gateway for source 3 (AXI Ethernet Lite ip2intc_irpt,
 # a one cycle pulse); every other source keeps the level gateway.

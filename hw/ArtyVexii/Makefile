@@ -9,6 +9,9 @@
 #   rom-check  check the boot ROM BRAM contents of the routed design against
 #              ../bootrom/bootrom.coe (also a prerequisite of the bitstream, see below)
 #   ip         package the VexiiRiscv IP core (../ip/vexii, make ip)
+#   synth-check  check the synthesis log of the VexiiRiscv IP cell: no
+#              'Synth 8-6430' and every Ram_1w_1ra (asynchronous read) in
+#              distributed RAM (also a prerequisite of implementation, see below)
 #   flash-id   non-destructive identification of the configuration flash over
 #              JTAG: for each part of FLASH_ID_PARTS the cfgmem core is loaded
 #              into the FPGA and the first 256 bytes are read back (no erase,
@@ -61,6 +64,11 @@ BOOTROM_WIDTH = 32
 ROM_CHECK_OK = $(PROJ_DIR)/rom_check.ok
 ROM_CHECK_CELLS = u_rom/*
 
+# synthesis gate of the VexiiRiscv IP cell (scripts/synth_check.sh): synthesis log of
+# its out-of-context run and the marker written on success
+VEXII_SYNTH_LOG = $(PROJ_DIR)/$(FPGA_TOP).runs/system_vexii_0_0_synth_1/runme.log
+SYNTH_CHECK_OK = $(PROJ_DIR)/synth_check.ok
+
 # configuration flash: Arty A7 boards carry either a Spansion S25FL128S or (newer
 # revisions) a Micron MT25QL128; FLASH_PART stays at the vivado.mk default
 # (s25fl128sxxxxxx0-spi-x1_x2_x4) until 'make flash-id' has identified this board
@@ -68,7 +76,7 @@ FLASH_ID_PARTS = s25fl128sxxxxxx0-spi-x1_x2_x4 mt25ql128-spi-x1_x2_x4
 
 include ../common/vivado.mk
 
-.PHONY: ip rom-check flash-id FORCE
+.PHONY: ip rom-check synth-check flash-id FORCE
 
 # the IP sub-make is always consulted; GNU make re-checks the timestamp of
 # component.xml afterwards, so dependents are rebuilt only when it really changed
@@ -112,6 +120,19 @@ $(ROM_CHECK_OK): $(ROUTE_DCP) $(BOOTROM_COE) scripts/rom_check.tcl
 	@test -f $@ || { echo "ERROR: boot ROM check did not pass"; exit 1; }
 
 $(BIT_FILE): $(ROM_CHECK_OK)
+
+# Synthesis gate (defect D-E8.4-1): with an asynchronous read memory (Ram_1w_1ra,
+# e.g. the register file with --regfile-async) Vivado may absorb the read address
+# register into a block RAM, which returns wrong data on a read/write address
+# collision (Synth 8-6430). ../ip/vexii/src/vexii_rams.v forces distributed RAM;
+# this check fails the build before implementation if the synthesis log of the
+# IP cell still reports Synth 8-6430 or a Ram_1w_1ra memory in block RAM.
+synth-check: $(SYNTH_CHECK_OK)
+
+$(SYNTH_CHECK_OK): $(SYN_DCP) scripts/synth_check.sh
+	sh scripts/synth_check.sh $(VEXII_SYNTH_LOG) $@
+
+$(ROUTE_DCP): $(SYNTH_CHECK_OK)
 
 # - a new IP package recreates the project: the BD instantiates the IP from the repo
 # - the MIG configuration lives in the block design script only (src/bd/system.tcl,

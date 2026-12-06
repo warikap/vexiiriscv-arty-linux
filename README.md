@@ -1,14 +1,13 @@
-# vexiiriscv-arty-linux: stage 7 snapshot
+# vexiiriscv-arty-linux: stage 8 snapshot
 
 Linux-capable VexiiRiscv SoC on the Digilent Arty A7-35, built in stages.
-This commit is the state after **stage 7: AXI Quad SPI and AXI Ethernet
-Lite in the SoC, Linux networking**.
+This commit is the state after **stage 8: Faster VexiiRiscv configuration
+with branch prediction and 2-way caches**.
 
-AXI Quad SPI (configuration flash, STARTUPE2) and AXI Ethernet Lite (MII,
-DP83848J PHY) in the block design and the top level, a rising edge PLIC
-gateway patch for the Ethernet pulse interrupt with its simulation test,
-device tree and kernel driver, and init scripts that start DHCP at boot
-without blocking the login.
+Configuration E2: 2-way 8 KiB L1 caches, BTB + gshare + RAS, asynchronous
+register file in LUTRAM, LSU bypass and late ALU (about 2.1x Dhrystone and
+1.7x CoreMark per MHz), with a synthesis gate against a register file
+mapped to block RAM.
 
 The complete documentation (README.md with build, flash and boot
 instructions, RESULTS.md) is in the latest commit of this repository.

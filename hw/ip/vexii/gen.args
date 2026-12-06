@@ -17,16 +17,26 @@
 # Boot from the BRAM boot ROM on pBus at 0x0 (default is 0x80000000)
 --reset-vector=0
 
-# L1 caches: 1 way x 64 sets (default) x 64 B lines = 4 KiB each.
+# L1 caches: 2 ways x 64 sets (default) x 64 B lines = 8 KiB each.
 # The data cache is write-back, non-coherent (single hart, no DMA).
 --fetch-l1
---fetch-l1-ways=1
+--fetch-l1-ways=2
 --lsu-l1
---lsu-l1-ways=1
+--lsu-l1-ways=2
 
-# Pipeline / timing
+# Branch prediction: BTB + gshare + return address stack
+--with-btb
+--with-gshare
+--with-ras
+
+# Pipeline / timing (configuration E2, see cores/vexiiriscv in riscv-softcore-bench):
+# asynchronous register file read (LUTRAM, one stage less), LSU bypass,
+# late ALU (implies bypass from stage 0 and late store rs2)
 --allow-bypass-from=0
 --relaxed-branch
+--regfile-async
+--with-lsu-bypass
+--with-late-alu
 
 # PLIC: rising edge gateway for source 3 (AXI Ethernet Lite ip2intc_irpt,
 # a one cycle pulse); every other source keeps the level gateway.

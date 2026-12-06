@@ -3,7 +3,8 @@
 //
 // The core (rtl/VexiiArty.v) is generated with fixed options by
 // vexiiriscv.soc.litex.SocGen (see gen.args): RV32IMA + S/U + Sv32,
-// I$/D$ 4 KiB, CLINT @ 0xF001_0000 and PLIC @ 0xF0C0_0000 inside.
+// I$/D$ 8 KiB 2-way, BTB + gshare + RAS, CLINT @ 0xF001_0000 and
+// PLIC @ 0xF0C0_0000 inside.
 // The wrapper has no parameters: nothing here is configurable.
 //
 // - aclk / aresetn: single clock domain. aresetn is synchronised to

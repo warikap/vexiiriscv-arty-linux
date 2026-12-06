@@ -69,7 +69,15 @@ module Ram_1w_1rs #(
 endmodule
 
 // One write port, one asynchronous read port.
-// Used by the MMU translation storages (TLBs) and small context buffers.
+// Used by the MMU translation storages (TLBs), the RAS stack, small context
+// buffers and, with --regfile-async, the integer register file.
+// The memory is forced into distributed RAM (LUTRAM): the read address of
+// some users (register file) comes straight from a register, and without
+// the attribute Vivado absorbs that register into a block RAM. A block RAM
+// returns old/undefined data when the write and the registered read hit the
+// same address in one cycle, while the asynchronous read returns the new
+// data (Synth 8-6430). The memory is named ram_1ra so that the synthesis
+// gate of hw/ArtyVexii (scripts/synth_check.sh) can find it in the reports.
 module Ram_1w_1ra #(
     // Generics not used here are kept to match the blackbox interface
     /* verilator lint_off UNUSEDPARAM */
@@ -95,19 +103,20 @@ module Ram_1w_1ra #(
 );
     localparam integer COL_WIDTH = wrDataWidth / wrMaskWidth;
 
-    reg [wrDataWidth-1:0] ram_block [0:wordCount-1];
+    (* ram_style = "distributed" *)
+    reg [wrDataWidth-1:0] ram_1ra [0:wordCount-1];
     integer i;
 
     always @(posedge clk) begin
         if (wr_en) begin
             for (i = 0; i < wrMaskWidth; i = i + 1) begin
                 if (wr_mask[i] || !wrMaskEnable)
-                    ram_block[wr_addr][i*COL_WIDTH +: COL_WIDTH] <= wr_data[i*COL_WIDTH +: COL_WIDTH];
+                    ram_1ra[wr_addr][i*COL_WIDTH +: COL_WIDTH] <= wr_data[i*COL_WIDTH +: COL_WIDTH];
             end
         end
     end
 
-    assign rd_data = ram_block[rd_addr];
+    assign rd_data = ram_1ra[rd_addr];
 endmodule
 
 `default_nettype wire
