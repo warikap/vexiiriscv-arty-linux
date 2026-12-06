@@ -287,6 +287,52 @@ $(addprefix test-,$(TEST_NAMES)): test-%: FORCE
 	BUILD="$(BUILD)" MAKE="$(MAKE)" JITTER=$(JITTER) TRACE=$(TRACE) UART_CYCLES=$(UART_CYCLES) UART_KIND=$(UART_KIND) \
 	UART_DIV=$(UART_DIV) ROM_IMG="$(ROM_IMG)" FLASH_IMG="$(FLASH_IMG)" FULL_MAX_CYCLES=$(FULL_MAX_CYCLES) tests/run.sh $*
 
+###################################################################
+# E9.2: LiteEth IP (hw/ip/liteeth, read only) on its own
+###################################################################
+#   model-liteeth  Verilator model of liteeth_axi (wrapper + generated
+#                  netlist, primitive models tb/liteeth_prims.v)
+#   test-liteeth   tb/tb_liteeth.cpp for every run of LE_RUNS
+#                  (seed:jitter:rx_ppm): reset/phy_rst_n, CSR, bus timeout,
+#                  MDIO, crg_reset, TX->RX loopback on an MII model,
+#                  RX direct, level irq, RX overflow; rc 0 = PASS,
+#                  logs in build/logs/liteeth-<seed>.log
+#   LE_WAIVE=a,b   known defects reported as KNOWN instead of FAIL
+#                  (ifg, crc, preamble, crgfifo; hw/ip/liteeth/doc/E9.1.md, section 12)
+
+LITEETH_DIR := $(TOP_DIR)/hw/ip/liteeth
+LE_DIR      := $(BUILD)/model_liteeth
+LE_MODEL    := $(LE_DIR)/Vliteeth_axi
+LE_SRCS     := tb/liteeth_prims.v $(LITEETH_DIR)/rtl/liteeth_core.v $(LITEETH_DIR)/src/liteeth_axi.v
+LE_RUNS     ?= 1:0:0 2:1:0 3:1:100 4:1:-100 5:0:-50 6:1:0
+LE_VFLAGS   := --cc --exe --build -j 0 -O2 --x-assign unique --x-initial unique \
+               --trace-fst --top-module liteeth_axi -Wno-fatal -Wno-lint -Wno-style \
+               -CFLAGS "-O2 -std=c++17" -Mdir $(LE_DIR) -o Vliteeth_axi
+
+.PHONY: model-liteeth test-liteeth
+
+model-liteeth: $(LE_MODEL)
+
+$(LE_MODEL): tb/tb_liteeth.cpp $(LE_SRCS)
+	@mkdir -p $(LE_DIR)
+	$(VERILATOR) $(LE_VFLAGS) $(abspath $(LE_SRCS)) $(abspath tb/tb_liteeth.cpp) > $(LE_DIR).build.log 2>&1 \
+		|| { tail -40 $(LE_DIR).build.log; exit 1; }
+	@echo "model: $@"
+
+test-liteeth: $(LE_MODEL)
+	@mkdir -p $(BUILD)/logs
+	@rc=0; for r in $(LE_RUNS); do \
+		IFS=: read seed jit ppm <<< "$$r"; \
+		log=$(BUILD)/logs/liteeth-$$seed.log; \
+		$(LE_MODEL) +seed=$$seed +jitter=$$jit +rx_ppm=$$ppm $(if $(LE_WAIVE),+waive=$(LE_WAIVE)) \
+			$(if $(filter 1,$(TRACE)),+trace=$(BUILD)/logs/liteeth-$$seed.fst) > $$log 2>&1; \
+		st=$$?; res=$$(grep -h '^RESULT' $$log); \
+		echo "liteeth seed=$$seed jitter=$$jit rx_ppm=$$ppm: $${res:-no RESULT} (rc $$st)"; \
+		grep -h '^FAIL' $$log | head -5; \
+		[ $$st -eq 0 ] && [ "$$res" = "RESULT: PASS" ] || rc=1; \
+	done; \
+	[ $$rc -eq 0 ] && echo "test-liteeth: PASS" || { echo "test-liteeth: FAIL"; exit 1; }
+
 clean:
 	rm -rf $(BUILD)
 

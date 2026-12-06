@@ -1,0 +1,35 @@
+diff --git a/liteeth/gen.py b/liteeth/gen.py
+index 10f8a5e..9dc585d 100755
+--- a/liteeth/gen.py
++++ b/liteeth/gen.py
+@@ -82,7 +82,11 @@ _io = [
+     ),
+     ("mii", 0,
+         Subsignal("rst_n",   Pins(1)),
+-        Subsignal("mdio",    Pins(1)),
++        # MDIO split into input/output/output-enable: the tri-state
++        # buffer is left to the user (e.g. a Vivado block design wrapper).
++        Subsignal("mdio_i",  Pins(1)),
++        Subsignal("mdio_o",  Pins(1)),
++        Subsignal("mdio_oe", Pins(1)),
+         Subsignal("mdc",     Pins(1)),
+         Subsignal("rx_dv",   Pins(1)),
+         Subsignal("rx_er",   Pins(1)),
+diff --git a/liteeth/phy/common.py b/liteeth/phy/common.py
+index e3b7746..6ca0ead 100644
+--- a/liteeth/phy/common.py
++++ b/liteeth/phy/common.py
+@@ -55,4 +55,12 @@ class LiteEthPHYMDIO(LiteXModule):
+             data_w.eq(  self._w.storage[2]),
+         ]
+         self.specials += MultiReg(data_r, self._r.status[0])
+-        self.specials += Tristate(pads.mdio, data_w, data_oe, data_r)
++        if hasattr(pads, "mdio_i"):
++            # Split MDIO pads: no tri-state buffer in the core.
++            self.comb += [
++                pads.mdio_o.eq(data_w),
++                pads.mdio_oe.eq(data_oe),
++                data_r.eq(pads.mdio_i),
++            ]
++        else:
++            self.specials += Tristate(pads.mdio, data_w, data_oe, data_r)

@@ -1,13 +1,13 @@
-# vexiiriscv-arty-linux: stage 8 snapshot
+# vexiiriscv-arty-linux: stage 9 snapshot
 
 Linux-capable VexiiRiscv SoC on the Digilent Arty A7-35, built in stages.
-This commit is the state after **stage 8: Faster VexiiRiscv configuration
-with branch prediction and 2-way caches**.
+This commit is the state after **stage 9: LiteEth MAC as a reusable Vivado
+IP core**.
 
-Configuration E2: 2-way 8 KiB L1 caches, BTB + gshare + RAS, asynchronous
-register file in LUTRAM, LSU bypass and late ALU (about 2.1x Dhrystone and
-1.7x CoreMark per MHz), with a synthesis gate against a register file
-mapped to block RAM.
+LiteEth (MAC + MII PHY) generated from pinned LiteX/LiteEth sources with
+two LiteEth patches, packaged as an AXI4-Lite IP core with CDC constraints,
+a Verilator testbench, design notes and integration notes; the Arty design
+keeps AXI Ethernet Lite.
 
 The complete documentation (README.md with build, flash and boot
 instructions, RESULTS.md) is in the latest commit of this repository.

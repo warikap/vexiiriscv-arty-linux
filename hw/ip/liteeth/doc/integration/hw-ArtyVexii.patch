@@ -1,0 +1,383 @@
+diff --git a/hw/ArtyVexii/Makefile b/hw/ArtyVexii/Makefile
+index ab7266c..f2b8b26 100644
+--- a/hw/ArtyVexii/Makefile
++++ b/hw/ArtyVexii/Makefile
+@@ -8,7 +8,8 @@
+ # Local targets:
+ #   rom-check  check the boot ROM BRAM contents of the routed design against
+ #              ../bootrom/bootrom.coe (also a prerequisite of the bitstream, see below)
+-#   ip         package the VexiiRiscv IP core (../ip/vexii, make ip)
++#   ip         package the VexiiRiscv and LiteEth IP cores (../ip/vexii and
++#              ../ip/liteeth, make ip)
+ #   synth-check  check the synthesis log of the VexiiRiscv IP cell: no
+ #              'Synth 8-6430' and every Ram_1w_1ra (asynchronous read) in
+ #              distributed RAM (also a prerequisite of implementation, see below)
+@@ -43,8 +44,8 @@ TCL_FILES = src/bd/system.tcl
+ BD_NAME = system
+ BD_TCL = src/bd/system.tcl
+ 
+-# VexiiRiscv IP repository, set as ip_repo_paths before the BD script runs
+-IP_REPO_PATHS = ../ip/vexii/repo
++# VexiiRiscv and LiteEth IP repositories, set as ip_repo_paths before the BD script runs
++IP_REPO_PATHS = ../ip/vexii/repo ../ip/liteeth/repo
+ 
+ # JTAG target pattern, e.g. *<serial>A when several cables share the hw_server (empty: the first target with the device)
+ HW_TARGET ?=
+@@ -53,6 +54,11 @@ HW_TARGET ?=
+ IP_VEXII_DIR = ../ip/vexii
+ IP_VEXII_XML = $(IP_VEXII_DIR)/repo/component.xml
+ 
++# LiteEth Ethernet MAC + MII PHY IP core (packaged by ../ip/liteeth from its
++# committed netlist; no Python is run by its 'ip' target)
++IP_LITEETH_DIR = ../ip/liteeth
++IP_LITEETH_XML = $(IP_LITEETH_DIR)/repo/component.xml
++
+ # boot ROM image (BRAM init file, built in ../bootrom), its copy in the project
+ # directory read by synthesis, and the size of the memory (src/rtl/bootrom_mem.v)
+ BOOTROM_COE = ../bootrom/bootrom.coe
+@@ -80,11 +86,14 @@ include ../common/vivado.mk
+ 
+ # the IP sub-make is always consulted; GNU make re-checks the timestamp of
+ # component.xml afterwards, so dependents are rebuilt only when it really changed
+-ip: $(IP_VEXII_XML)
++ip: $(IP_VEXII_XML) $(IP_LITEETH_XML)
+ 
+ $(IP_VEXII_XML): FORCE
+ 	$(MAKE) -C $(IP_VEXII_DIR) ip
+ 
++$(IP_LITEETH_XML): FORCE
++	$(MAKE) -C $(IP_LITEETH_DIR) ip
++
+ FORCE:
+ 
+ # the boot ROM is not built from here (separate toolchain)
+@@ -143,8 +152,8 @@ $(ROUTE_DCP): $(SYNTH_CHECK_OK)
+ # - the boot ROM image copy (a project file) has to exist when the project is
+ #   created; its content changes trigger synthesis (SYN_FILES prerequisite of the
+ #   synthesis checkpoint) but not a new project
+-$(XPR_FILE): $(IP_VEXII_XML) | $(BOOTROM_MEM)
+-$(SYN_DCP): $(IP_VEXII_XML)
++$(XPR_FILE): $(IP_VEXII_XML) $(IP_LITEETH_XML) | $(BOOTROM_MEM)
++$(SYN_DCP): $(IP_VEXII_XML) $(IP_LITEETH_XML)
+ 
+ # flash identification (read-only), see 'flash-id' in the header
+ # - no prerequisites: it needs neither the project nor the bitstream, so it never
+diff --git a/hw/ArtyVexii/src/bd/system.tcl b/hw/ArtyVexii/src/bd/system.tcl
+index ef4389a..953c5b1 100644
+--- a/hw/ArtyVexii/src/bd/system.tcl
++++ b/hw/ArtyVexii/src/bd/system.tcl
+@@ -131,10 +131,10 @@ xilinx.com:ip:axi_crossbar:*\
+ xilinx.com:ip:axi_bram_ctrl:*\
+ xilinx.com:ip:axi_gpio:*\
+ xilinx.com:ip:xlconcat:*\
+-xilinx.com:ip:xlconstant:*\
+ xilinx.com:ip:axi_uart16550:*\
+ xilinx.com:ip:axi_quad_spi:*\
+-xilinx.com:ip:axi_ethernetlite:*\
++user.org:user:liteeth_axi:*\
++xilinx.com:ip:xlconstant:*\
+ "
+ 
+    set list_ips_missing ""
+@@ -492,19 +492,13 @@ proc create_root_design { parentCell } {
+   set irq_concat [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat irq_concat ]
+   set_property -dict [list \
+     CONFIG.IN0_WIDTH {1} \
+-    CONFIG.IN1_WIDTH {30} \
+-    CONFIG.NUM_PORTS {2} \
++    CONFIG.IN1_WIDTH {2} \
++    CONFIG.IN2_WIDTH {1} \
++    CONFIG.IN3_WIDTH {27} \
++    CONFIG.NUM_PORTS {4} \
+   ] $irq_concat
+ 
+ 
+-  # Create instance: irq_zero, and set properties
+-  set irq_zero [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant irq_zero ]
+-  set_property -dict [list \
+-    CONFIG.CONST_VAL {0} \
+-    CONFIG.CONST_WIDTH {30} \
+-  ] $irq_zero
+-
+-
+   # Create instance: uart_0, and set properties
+   set uart_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_uart16550 uart_0 ]
+   set_property -dict [list \
+@@ -530,41 +524,30 @@ proc create_root_design { parentCell } {
+ 
+ 
+   # Create instance: eth_0, and set properties
+-  set eth_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_ethernetlite eth_0 ]
+-  set_property -dict [list \
+-    CONFIG.C_INCLUDE_GLOBAL_BUFFERS {1} \
+-    CONFIG.C_INCLUDE_INTERNAL_LOOPBACK {0} \
+-    CONFIG.C_INCLUDE_MDIO {1} \
+-    CONFIG.C_RX_PING_PONG {1} \
+-    CONFIG.C_S_AXI_PROTOCOL {AXI4LITE} \
+-    CONFIG.C_TX_PING_PONG {1} \
+-  ] $eth_0
++  set eth_0 [ create_bd_cell -type ip -vlnv user.org:user:liteeth_axi eth_0 ]
+ 
+-
+-  # Create instance: irq_edge_zero_lo, and set properties
+-  set irq_edge_zero_lo [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant irq_edge_zero_lo ]
++  # Create instance: irq_zero_lo, and set properties
++  set irq_zero_lo [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant irq_zero_lo ]
+   set_property -dict [list \
+     CONFIG.CONST_VAL {0} \
+     CONFIG.CONST_WIDTH {2} \
+-  ] $irq_edge_zero_lo
++  ] $irq_zero_lo
+ 
+ 
+-  # Create instance: irq_edge_zero_hi, and set properties
+-  set irq_edge_zero_hi [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant irq_edge_zero_hi ]
++  # Create instance: irq_zero_hi, and set properties
++  set irq_zero_hi [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant irq_zero_hi ]
+   set_property -dict [list \
+     CONFIG.CONST_VAL {0} \
+-    CONFIG.CONST_WIDTH {28} \
+-  ] $irq_edge_zero_hi
++    CONFIG.CONST_WIDTH {27} \
++  ] $irq_zero_hi
+ 
+ 
+-  # Create instance: irq_edge_concat, and set properties
+-  set irq_edge_concat [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat irq_edge_concat ]
++  # Create instance: irq_edge_zero, and set properties
++  set irq_edge_zero [ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant irq_edge_zero ]
+   set_property -dict [list \
+-    CONFIG.IN0_WIDTH {2} \
+-    CONFIG.IN1_WIDTH {1} \
+-    CONFIG.IN2_WIDTH {28} \
+-    CONFIG.NUM_PORTS {3} \
+-  ] $irq_edge_concat
++    CONFIG.CONST_VAL {0} \
++    CONFIG.CONST_WIDTH {31} \
++  ] $irq_edge_zero
+ 
+ 
+   # Create interface connections
+@@ -575,7 +558,7 @@ proc create_root_design { parentCell } {
+   connect_bd_intf_net -intf_net periph_xbar_M01_AXI [get_bd_intf_pins periph_xbar/M01_AXI] [get_bd_intf_pins uart_0/S_AXI]
+   connect_bd_intf_net -intf_net periph_xbar_M02_AXI [get_bd_intf_pins periph_xbar/M02_AXI] [get_bd_intf_pins gpio_0/S_AXI]
+   connect_bd_intf_net -intf_net periph_xbar_M03_AXI [get_bd_intf_pins periph_xbar/M03_AXI] [get_bd_intf_pins qspi_0/AXI_LITE]
+-  connect_bd_intf_net -intf_net periph_xbar_M04_AXI [get_bd_intf_pins periph_xbar/M04_AXI] [get_bd_intf_pins eth_0/S_AXI]
++  connect_bd_intf_net -intf_net periph_xbar_M04_AXI [get_bd_intf_pins periph_xbar/M04_AXI] [get_bd_intf_pins eth_0/s_axi]
+   connect_bd_intf_net -intf_net rom_ctrl_BRAM_PORTA [get_bd_intf_pins rom_ctrl/BRAM_PORTA] [get_bd_intf_ports rom]
+   connect_bd_intf_net -intf_net vexii_0_m_axi_mem [get_bd_intf_pins vexii_0/m_axi_mem] [get_bd_intf_pins mig_7series_0/S_AXI]
+   connect_bd_intf_net -intf_net vexii_0_m_axi_periph [get_bd_intf_pins vexii_0/m_axi_periph] [get_bd_intf_pins periph_xbar/S00_AXI]
+@@ -593,19 +576,17 @@ proc create_root_design { parentCell } {
+   [get_bd_pins mig_7series_0/sys_clk_i]
+   connect_bd_net -net clk_wiz_0_locked  [get_bd_pins clk_wiz_0/locked] \
+   [get_bd_pins and_sys_rst/Op2]
+-  connect_bd_net -net eth_0_ip2intc_irpt  [get_bd_pins eth_0/ip2intc_irpt] \
+-  [get_bd_pins irq_edge_concat/In1]
++  connect_bd_net -net eth_0_irq  [get_bd_pins eth_0/irq] \
++  [get_bd_pins irq_concat/In2]
+   connect_bd_net -net gpio_0_gpio2_io_o  [get_bd_pins gpio_0/gpio2_io_o] \
+   [get_bd_ports gpio_led]
+   connect_bd_net -net irq_concat_dout  [get_bd_pins irq_concat/dout] \
+   [get_bd_pins vexii_0/irq]
+-  connect_bd_net -net irq_edge_concat_dout  [get_bd_pins irq_edge_concat/dout] \
++  connect_bd_net -net irq_edge_zero_dout  [get_bd_pins irq_edge_zero/dout] \
+   [get_bd_pins vexii_0/irq_edge]
+-  connect_bd_net -net irq_edge_zero_hi_dout  [get_bd_pins irq_edge_zero_hi/dout] \
+-  [get_bd_pins irq_edge_concat/In2]
+-  connect_bd_net -net irq_edge_zero_lo_dout  [get_bd_pins irq_edge_zero_lo/dout] \
+-  [get_bd_pins irq_edge_concat/In0]
+-  connect_bd_net -net irq_zero_dout  [get_bd_pins irq_zero/dout] \
++  connect_bd_net -net irq_zero_hi_dout  [get_bd_pins irq_zero_hi/dout] \
++  [get_bd_pins irq_concat/In3]
++  connect_bd_net -net irq_zero_lo_dout  [get_bd_pins irq_zero_lo/dout] \
+   [get_bd_pins irq_concat/In1]
+   connect_bd_net -net mig_7series_0_init_calib_complete  [get_bd_pins mig_7series_0/init_calib_complete] \
+   [get_bd_pins rst_ui/dcm_locked] \
+@@ -620,7 +601,7 @@ proc create_root_design { parentCell } {
+   [get_bd_ports ui_clk] \
+   [get_bd_pins qspi_0/s_axi_aclk] \
+   [get_bd_pins qspi_0/ext_spi_clk] \
+-  [get_bd_pins eth_0/s_axi_aclk]
++  [get_bd_pins eth_0/aclk]
+   connect_bd_net -net mig_7series_0_ui_clk_sync_rst  [get_bd_pins mig_7series_0/ui_clk_sync_rst] \
+   [get_bd_pins rst_ui/ext_reset_in]
+   connect_bd_net -net qspi_0_io0_o  [get_bd_pins qspi_0/io0_o] \
+@@ -649,7 +630,7 @@ proc create_root_design { parentCell } {
+   [get_bd_pins gpio_0/s_axi_aresetn] \
+   [get_bd_pins uart_0/s_axi_aresetn] \
+   [get_bd_pins qspi_0/s_axi_aresetn] \
+-  [get_bd_pins eth_0/s_axi_aresetn]
++  [get_bd_pins eth_0/aresetn]
+   connect_bd_net -net sw_1  [get_bd_ports sw] \
+   [get_bd_pins gpio_0/gpio_io_i]
+   connect_bd_net -net uart_0_ip2intc_irpt  [get_bd_pins uart_0/ip2intc_irpt] \
+@@ -661,7 +642,7 @@ proc create_root_design { parentCell } {
+ 
+   # Create address segments
+   assign_bd_address -offset 0x80000000 -range 0x10000000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_mem] [get_bd_addr_segs mig_7series_0/memmap/memaddr] -force
+-  assign_bd_address -offset 0x95000000 -range 0x00010000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs eth_0/S_AXI/Reg] -force
++  assign_bd_address -offset 0x95000000 -range 0x00010000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs eth_0/s_axi/reg0] -force
+   assign_bd_address -offset 0x94000000 -range 0x00010000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs gpio_0/S_AXI/Reg] -force
+   assign_bd_address -offset 0x93000000 -range 0x00010000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs qspi_0/AXI_LITE/Reg] -force
+   assign_bd_address -offset 0x00000000 -range 0x00008000 -target_address_space [get_bd_addr_spaces vexii_0/m_axi_periph] [get_bd_addr_segs rom_ctrl/S_AXI/Mem0] -force
+diff --git a/hw/ArtyVexii/src/constr/eth.xdc b/hw/ArtyVexii/src/constr/eth.xdc
+index 6b41f9a..d61d14a 100644
+--- a/hw/ArtyVexii/src/constr/eth.xdc
++++ b/hw/ArtyVexii/src/constr/eth.xdc
+@@ -1,5 +1,5 @@
+-## Ethernet constraints: AXI Ethernet Lite eth_0 on the TI DP83848J PHY
+-## (MII, 100 Mbit/s), PHY reference clock output.
++## Ethernet constraints: LiteEth eth_0 (liteeth_axi, ../ip/liteeth) on the
++## TI DP83848J PHY (MII, 100 Mbit/s), PHY reference clock output.
+ ## Used in implementation only and read after qspi.xdc and BEFORE timing.xdc
+ ## (XDC_FILES ... qspi.xdc@impl eth.xdc@impl timing.xdc@impl): the clock
+ ## group in timing.xdc (-include_generated_clocks CLK100MHZ) must see the
+@@ -8,31 +8,33 @@
+ ##
+ ## Clocks
+ ## - eth_rx_clk, eth_tx_clk: 25 MHz (100 Mbit/s MII), driven by the PHY.
+-##   They enter the IP directly (C_INCLUDE_GLOBAL_BUFFERS = 1, no internal
+-##   loopback: IBUF + BUFG for each clock inside the IP). The IP's own XDC creates
+-##   clocks on its phy_tx_clk/phy_rx_clk ports, which resolve to these
+-##   top-level ports (see below).
+-## - Clock domain crossings MII <-> s_axi_aclk (= ui_clk) are inside the IP
+-##   (lib_cdc synchronisers, XPM CDC macros and dual-port buffer memories).
+-##   The IP XDC sets false paths to its *cdc_to* synchroniser inputs, the XPM
+-##   macros add set_max_delay -datapath_only; the remaining crossings are
+-##   bounded at the end of this file (no clock group to ui_clk).
++##   They enter the IP directly (IBUF + BUFG for each clock inside the IP
++##   wrapper). The IP creates no clocks, so both are created here.
++## - Clock domain crossings MII <-> aclk (= ui_clk) are inside the IP (async
++##   FIFOs with gray code pointers, pulse synchronisers, reset synchronisers;
++##   see ../ip/liteeth/doc/E9.1.md). The IP XDC (scoped, processed LATE)
++##   bounds every aclk <-> MII path with set_max_delay -datapath_only of one
++##   aclk period and sets false paths to the asynchronous presets of its reset
++##   synchronisers. No clock group between the MII clocks and ui_clk here: it
++##   would override those bounds (TIMING-24).
+ ##
+ ## MII timing, TI DP83848J data sheet (AC timing, "100 Mb/s MII Transmit
+ ## Timing" / "100 Mb/s MII Receive Timing"):
+ ## - receive: RX_CLK rising edge to RXD[3:0], RX_DV, RX_ER valid 10 ns min,
+ ##   30 ns max (period 40 ns: data valid 10 ns before and 10 ns after the
+-##   capturing RX_CLK rising edge); the IP samples on the rising edge;
++##   capturing RX_CLK rising edge); the IP samples RXD/RX_DV on the rising
++##   edge (RX_ER is not used by the core);
+ ## - transmit: TXD[3:0], TX_EN setup 10 ns min and hold 0 ns min to the
+ ##   TX_CLK rising edge at the PHY; the IP launches on the TX_CLK rising edge.
+ ## Board traces (Arty A7, FPGA bank 15 to the PHY, a few cm): estimate 0.2 ns
+ ## max, 0 ns min for both clock and data.
+-## - CRS and COL are asynchronous to the MII clocks (IEEE 802.3 clause 22);
+-##   the IP synchronises them. MDC/MDIO: MDC is a register output of the IP
+-##   on s_axi_aclk at <= 2.5 MHz, MDIO is sampled by the IP on s_axi_aclk
+-##   relative to MDC edges it generates itself (hundreds of ns of margin), so
+-##   no I/O timing on the AXI clock is needed. eth_rstn = peripheral_aresetn
+-##   (static).
++## - CRS and COL are asynchronous to the MII clocks (IEEE 802.3 clause 22)
++##   and not used by the core. MDC/MDIO: bit-banged by software through CSRs
++##   (MDC and MDIO output enable / data are aclk register outputs, MDIO input
++##   through a 2 FF synchroniser on aclk; edges microseconds apart), so no I/O
++##   timing is needed. eth_rstn is the IP's phy_rst_n output, an aclk register
++##   (static: low during the peripheral reset plus 256 aclk cycles, or while
++##   software sets the PHY reset CSR).
+ 
+ set eth_tco_min    10.0  ;# PHY RX_CLK to RX data, min
+ set eth_tco_max    30.0  ;# PHY RX_CLK to RX data, max
+@@ -41,11 +43,9 @@ set eth_th          0.0  ;# PHY TX data hold after TX_CLK
+ set eth_trace_max   0.2
+ set eth_trace_min   0.0
+ 
+-## No create_clock here: the IP XDC (C_INCLUDE_GLOBAL_BUFFERS = 1) already
+-## creates both clocks, 40 ns, on the top-level ports, named after them
+-## (eth_rx_clk, eth_tx_clk); overriding a scoped IP clock is flagged by the
+-## methodology checks (XDCC-1/XDCC-7). Should the IP stop creating them, the
+-## get_clocks queries below fail with critical warnings.
++## MII clocks from the PHY, 25 MHz (needed by the IP XDC as well)
++create_clock -name eth_rx_clk -period 40.000 [get_ports eth_rx_clk]
++create_clock -name eth_tx_clk -period 40.000 [get_ports eth_tx_clk]
+ 
+ ## receive data, relative to RX_CLK at the FPGA pin: launch at the PHY clock
+ ## pin (clock trace before the FPGA pin), plus the data trace
+@@ -74,20 +74,8 @@ create_generated_clock -name eth_ref_clk -source $eth_ref_oddr_c -add \
+     -master_clock [get_clocks -of_objects $eth_ref_oddr_c -filter {NAME !~ *_1}] \
+     -divide_by 1 [get_ports eth_ref_clk]
+ 
+-## Crossings MII <-> s_axi_aclk (ui_clk, clk_pll_i of both CLK100MHZ trees):
+-## the XPM CDC macros inside the IP carry their own point-to-point
+-## set_max_delay -datapath_only constraints, and the IP XDC sets false paths
+-## to its lib_cdc synchroniser inputs; a clock group would override both
+-## (TIMING-24). The remaining crossings get a datapath-only bound of one
+-## ui_clk period (the shorter of the two periods) in each direction; the more
+-## specific IP/XPM constraints keep precedence. The two MII clocks have no
+-## common paths (internal loopback disabled) and are asynchronous to each
+-## other.
+-set eth_axi_clks [get_clocks -of_objects [get_pins u_system/system_i/eth_0/s_axi_aclk]]
+-set eth_axi_period [get_property -min PERIOD $eth_axi_clks]
+-set_max_delay -datapath_only -from [get_clocks eth_rx_clk] -to $eth_axi_clks $eth_axi_period
+-set_max_delay -datapath_only -from $eth_axi_clks -to [get_clocks eth_rx_clk] $eth_axi_period
+-set_max_delay -datapath_only -from [get_clocks eth_tx_clk] -to $eth_axi_clks $eth_axi_period
+-set_max_delay -datapath_only -from $eth_axi_clks -to [get_clocks eth_tx_clk] $eth_axi_period
++## The two MII clocks have no common paths in the core (separate eth_rx /
++## eth_tx domains, no internal loopback) and are asynchronous to each other.
++## Crossings MII <-> ui_clk are constrained by the IP XDC (see above).
+ set_clock_groups -name eth_mii_async -asynchronous \
+     -group [get_clocks eth_rx_clk] -group [get_clocks eth_tx_clk]
+diff --git a/hw/ArtyVexii/src/constr/timing.xdc b/hw/ArtyVexii/src/constr/timing.xdc
+index 2de7d33..35c8887 100644
+--- a/hw/ArtyVexii/src/constr/timing.xdc
++++ b/hw/ArtyVexii/src/constr/timing.xdc
+@@ -15,7 +15,8 @@
+ ## Ethernet (MII, eth_ref_clk) constraints in eth.xdc; both are read before
+ ## this file, so that their generated clocks qspi_sck and eth_ref_clk are
+ ## covered by the CLK100MHZ clock group below. The MII clocks eth_rx_clk and
+-## eth_tx_clk (from the PHY) are asynchronous to everything (eth.xdc).
++## eth_tx_clk (from the PHY, eth.xdc) are asynchronous to everything; their
++## crossings to ui_clk are bounded by the LiteEth IP XDC (no clock group).
+ 
+ ## Board-level asynchronous I/O: no timing relation to any internal clock.
+ ##   ck_rst      - reset button, MIG sys_rst (synchronised inside the MIG)
+diff --git a/hw/ArtyVexii/src/rtl/arty_vexii.v b/hw/ArtyVexii/src/rtl/arty_vexii.v
+index 1b40b14..e734e07 100644
+--- a/hw/ArtyVexii/src/rtl/arty_vexii.v
++++ b/hw/ArtyVexii/src/rtl/arty_vexii.v
+@@ -4,7 +4,7 @@
+ // - Block design 'system' (src/bd/system.tcl): clk_wiz (200 MHz MIG system
+ //   clock), MIG DDR3, VexiiRiscv (vexii_axi), boot ROM controller, AXI UART16550
+ //   (modem and user ports disabled in the IP, tied inactive inside), GPIO,
+-//   AXI Quad SPI, AXI Ethernet Lite.
++//   AXI Quad SPI, LiteEth (Ethernet MAC + MII PHY).
+ //   Single clock domain: everything runs on the MIG ui_clk (81.25 MHz).
+ // - Boot ROM memory (bootrom_mem, 32 KB BRAM) sits here, on the BD port 'rom'
+ //   (BRAM port A of rom_ctrl): synthesised globally in synth_1, so a changed
+@@ -19,18 +19,20 @@
+ //   synchroniser (ASYNC_REG) clocked by ui_clk, exported by the BD, before
+ //   it reaches the AXI UART16550 (whose start bit detection uses its first
+ //   internal sampling FF directly).
+-// - Ethernet: AXI Ethernet Lite eth_0 (0x95000000) on the TI DP83848J PHY
+-//   (MII, 100 Mbit/s, MDIO). The MII clocks eth_tx_clk/eth_rx_clk (25 MHz)
+-//   come from the PHY and enter the IP directly (IBUF + BUFG inside the IP,
+-//   clock domain crossing to ui_clk inside the IP). The MDIO tri-state buffer
+-//   is in the BD wrapper. eth_rstn is the IP's phy_rst_n output, i.e. the
+-//   peripheral reset (peripheral_aresetn): the PHY is held in reset from the
+-//   end of the configuration until the DDR3 calibration is done, and again on
+-//   every ck_rst. The PHY's 25 MHz reference clock (clk_wiz CLKOUT2, BUFG) is
+-//   forwarded to the eth_ref_clk pin through an ODDR; nothing else uses it.
+-//   Its interrupt (ip2intc_irpt, a one cycle pulse) is PLIC source 3 on the
+-//   rising edge port irq_edge of the CPU (edge gateway, gen.args
+-//   --plic-edge-sources=3); the UART interrupt is level source 1 on irq.
++// - Ethernet: LiteEth eth_0 (liteeth_axi, ../ip/liteeth, 0x95000000) on the
++//   TI DP83848J PHY (MII, 100 Mbit/s, MDIO bit-banged through CSRs). The MII
++//   clocks eth_tx_clk/eth_rx_clk (25 MHz) come from the PHY and enter the IP
++//   directly (IBUF + BUFG inside the IP, clock domain crossing to ui_clk
++//   inside the IP). The MDIO tri-state buffer is in the BD wrapper. eth_rstn
++//   is the IP's phy_rst_n output: low during the peripheral reset
++//   (peripheral_aresetn, i.e. from the end of the configuration until the
++//   DDR3 calibration is done, and again on every ck_rst) plus 256 ui_clk
++//   cycles, or while software sets the PHY reset CSR. The PHY's 25 MHz
++//   reference clock (clk_wiz CLKOUT2, BUFG) is forwarded to the eth_ref_clk
++//   pin through an ODDR; nothing else uses it. Its interrupt (level, high
++//   while a received frame or a TX done event is pending) is PLIC level
++//   source 4 on irq of the CPU; the UART interrupt is level source 1 on irq;
++//   irq_edge is unused (all 0).
+ // - UART TX (uart_rxd_out) is forced high (idle) while the SoC clock is not
+ //   running or the SoC is in reset: the transmit register of the AXI UART16550
+ //   has no power-up value (INIT 0 after configuration) and a synchronous

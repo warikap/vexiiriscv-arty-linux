@@ -1,0 +1,9 @@
+`verilator_config
+// The generated netlist is linted separately (make lint-netlist,
+// informative); keep the wrapper lint focused on hand-written src/.
+lint_off -file "*rtl/liteeth_core.v"
+lint_off -file "*lint_stubs.v"
+// Circular logic at signal (not bit) granularity in the generated netlist
+// (stream valid/ready of the RX CRC checker); reported for the whole
+// design, so it is waived by signal name, not by file.
+lint_off -rule UNOPTFLAT -file "*rtl/liteeth_core.v" -match "*u_core.*"

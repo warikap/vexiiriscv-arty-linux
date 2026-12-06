@@ -1,0 +1,45 @@
+diff --git a/liteeth/mac/core.py b/liteeth/mac/core.py
+index d01bebc..b2fa996 100644
+--- a/liteeth/mac/core.py
++++ b/liteeth/mac/core.py
+@@ -278,6 +278,12 @@ class LiteEthMACCore(LiteXModule):
+         self.rx_datapath = rx_datapath = RXDatapath()
+         # Start from the PHY source endpoint.
+         rx_datapath.pipeline.append(phy)
++        # 8-bit PHYs only drive last: derive last_be before the checkers
++        # (the CRC checker evaluates the CRC on last_be); otherwise it is
++        # only added in the domain switch, after the checkers, and CRC
++        # errors are never detected with a PHY-clocked datapath.
++        if (not with_sys_datapath) and (phy_dw == 8):
++            rx_datapath.add_last_be()
+         # Cross back to sys early when the datapath is system-clocked.
+         if with_sys_datapath:
+             rx_datapath.add_domain_switch()
+diff --git a/liteeth/phy/mii.py b/liteeth/phy/mii.py
+index ec7a786..cb4dfdb 100644
+--- a/liteeth/phy/mii.py
++++ b/liteeth/phy/mii.py
+@@ -51,7 +51,11 @@ class LiteEthPHYMIIRX(LiteXModule):
+ 
+         self.sync += [
+             converter.reset.eq(~pads.rx_dv),
+-            converter.sink.valid.eq(1),
++            # Valid only for nibbles received with RX_DV: an always valid
++            # sink accumulates the (not reset) last flag of the converter
++            # while idle, so the first byte of each frame came out with
++            # last = 1 (one preamble error counted per frame).
++            converter.sink.valid.eq(pads.rx_dv),
+             converter.sink.data.eq(pads.rx_data),
+         ]
+         self.comb += [
+@@ -96,6 +100,10 @@ class LiteEthPHYMII(LiteXModule):
+     dw          = 8
+     tx_clk_freq = 25e6
+     rx_clk_freq = 25e6
++    # Inter-frame gap in eth_tx cycles: one byte takes 2 MII clocks, so
++    # 96 bit times = 12 bytes = 24 cycles (the default of LiteEthMACGap,
++    # one byte per cycle, gives only 48 bit times).
++    tx_gap_cycles = 2*eth_interpacket_gap
+     def __init__(self, clock_pads, pads, with_hw_init_reset=True):
+         self.crg = LiteEthPHYMIICRG(clock_pads, pads, with_hw_init_reset)
+         self.tx  = ClockDomainsRenamer("eth_tx")(LiteEthPHYMIITX(pads))

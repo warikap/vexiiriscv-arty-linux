@@ -1,0 +1,52 @@
+#
+# LiteEth standalone core configuration (input of 'make gen', the only
+# source of the generator options). Read by liteeth/gen.py at LITEETH_SHA.
+#
+# Arty A7-35: TI DP83848J PHY, MII 100 Mbit/s (25 MHz RX/TX clocks from
+# the PHY, PHY address 1), 25 MHz PHY reference clock generated outside
+# the core (block design). One system clock domain: MIG ui_clk.
+#
+
+# PHY: MII (eth_rx / eth_tx clock domains from the PHY clocks)
+phy       : LiteEthPHYMII
+vendor    : xilinx
+toolchain : vivado
+
+# Core: MAC with SRAM slot buffers, AXI4-Lite slave (native, no bridge in
+# the wrapper), system clock = ui_clk 81.25 MHz.
+clk_freq   : 81.25e6
+core       : axi-lite
+# Frame bytes in SRAM words in memory order (byte 0 of the frame in bits
+# [7:0]), as in LiteX SoCs with little endian CPUs; the Linux driver
+# copies the slots with memcpy_fromio/memcpy_toio.
+endianness : little
+
+# Packet buffers: slot size = 2048 bytes of address space (default MTU
+# 1530 rounded up to a power of two), 383 x 32 bit of memory per slot.
+# RX slots (bus read only): one RAMB18 each; TX slots (bus read/write,
+# 32-bit true dual port): one RAMB36 each. 4 RX slots absorb bursts of
+# received frames during interrupt latency; 2 TX slots let the driver
+# copy the next frame while the previous one is sent.
+nrxslots   : 4
+ntxslots   : 2
+
+# Clock domain crossing FIFOs (32-bit words + flags, aclk side of the MAC):
+# depth 16 maps to LUTRAM, the default 32 to a RAMB36 each; at 100 Mbit/s
+# (one word per 8 MII clocks) 16 words are plenty.
+tx_cdc_depth : 16
+rx_cdc_depth : 16
+
+# SoC (bus/CSR) options
+soc:
+    # 32-bit CSRs (Linux 6.6 litex_liteeth uses 32-bit subregisters)
+    csr_data_width : 32
+    # No ctrl block (soft reset, scratch, bus error counter): not used
+    with_ctrl      : False
+    # Unmapped accesses end with a bus error after 1024 cycles instead of
+    # the default 1e6 (12.3 ms of a stalled CPU)
+    bus_timeout    : 1024
+    # Core addresses (the wrapper maps its 64 KiB AXI window onto them:
+    # window 0x0000-0x7FFF -> CSR, 0x8000-0xFFFF -> ethmac buffers)
+    mem_map:
+        csr    : 0x00000000
+        ethmac : 0x00010000

@@ -17,6 +17,13 @@ hw/ip/vexii/VexiiRiscv/
 hw/ip/vexii/build/
 hw/ip/vexii/repo/
 
+# LiteEth upstream (pinned SHA), local venv, build outputs, packaged IP
+# (the generated netlist hw/ip/liteeth/rtl/*.v IS committed)
+hw/ip/liteeth/upstream/
+hw/ip/liteeth/venv/
+hw/ip/liteeth/build/
+hw/ip/liteeth/repo/
+
 # build outputs
 hw/sim/build/
 hw/bootrom/build/
